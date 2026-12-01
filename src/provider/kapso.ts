@@ -45,7 +45,10 @@ interface KapsoMessage {
     from?: string | null;
     to?: string | null;
     text?: { body: string };
-    interactive?: { button_reply?: { title: string } };
+    interactive?: {
+        button_reply?: { title: string };
+        action?: { parameters?: { display_text?: string; url?: string } };
+    };
     kapso?: {
         direction: string;
         status?: string;
@@ -94,6 +97,20 @@ export function createKapsoProvider(name: string, config: Record<string, unknown
         return (await request<{ id: string }>("POST", `${META_API}/${phoneNumberId}/media`, form)).id;
     }
 
+    function mediaInfo(mediaId: string): Promise<{ download_url: string; mime_type: string; file_size: string }> {
+        return request("GET", `${META_API}/${encodeURIComponent(mediaId)}?${new URLSearchParams({ phone_number_id: phoneNumberId })}`);
+    }
+
+    /** Kapso describes the media of a message a moment after it is sent; until then Meta does, without a file name. */
+    async function withMediaData(message: KapsoMessage): Promise<KapsoMessage> {
+        const media = mediaOf(message);
+        if (!media?.id || !message.kapso || message.kapso.media_data) return message;
+        const { mime_type, file_size } = await mediaInfo(media.id);
+        const contentType = mime_type.split(";")[0]!.trim();
+        const media_data = { filename: `${message.type}.${contentType.split("/")[1]}`, content_type: contentType, byte_size: Number(file_size) };
+        return { ...message, kapso: { ...message.kapso, media_data } };
+    }
+
     return {
         name,
         kind: "chat",
@@ -114,7 +131,9 @@ export function createKapsoProvider(name: string, config: Record<string, unknown
                     events.push({ type: "status", providerId: item.message.id, status, messageId: null });
                 } else if (event === "whatsapp.message.received" || event === "whatsapp.message.sent") {
                     const message = normalize(item.message, item.conversation);
-                    if (message) events.push({ type: "message", providerId: message.providerId, message });
+                    if (!message) continue;
+                    const described = message.attachments.length === 0 || item.message.kapso?.media_data;
+                    events.push({ type: "message", providerId: message.providerId, ...(described ? { message } : {}) });
                 }
             }
             return events;
@@ -122,7 +141,7 @@ export function createKapsoProvider(name: string, config: Record<string, unknown
 
         async getMessage(providerId: string): Promise<ProviderMessage> {
             const { data } = await request<{ data: KapsoMessage }>("GET", `${PLATFORM_API}/messages/${encodeURIComponent(providerId)}`);
-            const message = normalize(data);
+            const message = normalize(await withMediaData(data));
             if (!message) throw new Error(`Kapso message ${providerId} has no phone number`);
             return message;
         },
@@ -169,8 +188,7 @@ export function createKapsoProvider(name: string, config: Record<string, unknown
 
         /** The attachment id is the media id; its download link is short-lived, so it is asked for each time. */
         async getAttachment(_providerMessageId: string, attachmentId: string): Promise<Uint8Array> {
-            const { download_url } = await request<{ download_url: string }>(
-                "GET", `${META_API}/${encodeURIComponent(attachmentId)}?${new URLSearchParams({ phone_number_id: phoneNumberId })}`);
+            const { download_url } = await mediaInfo(attachmentId);
             const res = await fetch(download_url);
             if (!res.ok) throw new Error(`Kapso media ${attachmentId} download failed: ${res.status}`);
             return new Uint8Array(await res.arrayBuffer());
@@ -189,11 +207,16 @@ function mediaOf(message: KapsoMessage): KapsoMedia | null {
     return (message as unknown as Record<string, KapsoMedia | undefined>)[message.type] ?? null;
 }
 
-/** Media shows its caption (a voice note, its transcript); anything else without a body shows Kapso's description of it. */
+/**
+ * Media shows its caption (a voice note, its transcript); anything else without a body shows Kapso's description of it,
+ * which leaves out the link of a link button.
+ */
 function textOf(message: KapsoMessage): string {
     if (message.type === "text") return message.text?.body ?? "";
     if (MEDIA_TYPES.has(message.type)) return mediaOf(message)?.caption ?? message.kapso?.transcript?.text ?? "";
-    return message.interactive?.button_reply?.title ?? message.kapso?.content ?? `[${message.type}]`;
+    const text = message.interactive?.button_reply?.title ?? message.kapso?.content ?? `[${message.type}]`;
+    const link = message.interactive?.action?.parameters;
+    return link?.url ? `${text}\n${link.display_text ? `${link.display_text}: ` : ""}${link.url}` : text;
 }
 
 function attachmentsOf(message: KapsoMessage): AttachmentMeta[] {

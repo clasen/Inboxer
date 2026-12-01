@@ -88,9 +88,25 @@ describe("kapso provider", () => {
         assert.deepEqual(message!.attachments, [{ id: "media-1", filename: "logo.png", content_type: "image/png", size: 2048, inline: false, content_id: null }]);
 
         const audio = { ...received, message: { ...received.message, type: "audio", text: undefined, audio: { id: "media-2" }, kapso: { direction: "inbound", transcript: { text: "Hola, soy Lucía" } } } };
-        const [voice] = provider.parseWebhook(signed("whatsapp.message.received", audio)) as [MessageEvent];
+        const [voice] = provider.parseWebhook(signed("whatsapp.message.received", { ...audio, message: { ...audio.message, kapso: { ...audio.message.kapso, media_data: { filename: "voice.ogg", content_type: "audio/ogg" } } } })) as [MessageEvent];
         assert.equal(voice.message!.text, "Hola, soy Lucía");
-        assert.equal(voice.message!.attachments[0]!.filename, "audio");
+    });
+
+    test("media Kapso has not described yet is read back, with Meta's description of it", async () => {
+        const image = { ...sent.message, type: "image", image: { id: "media-3", caption: "Tu preview" }, kapso: { direction: "outbound", status: "sent" } };
+        assert.deepEqual(provider.parseWebhook(signed("whatsapp.message.sent", { ...sent, message: image })), [{ type: "message", providerId: "wamid.out" }]);
+
+        const calls = mockFetch(url => url.includes("/media-3") ? { download_url: "https://files.test/x", mime_type: "image/png", file_size: "94281" } : { data: image });
+        const message = await provider.getMessage("wamid.out");
+        assert.deepEqual(message.attachments, [{ id: "media-3", filename: "image.png", content_type: "image/png", size: 94281, inline: false, content_id: null }]);
+        assert.equal(calls[1]!.url, `https://api.kapso.ai/meta/whatsapp/v24.0/media-3?phone_number_id=${PHONE_ID}`);
+    });
+
+    test("a link button shows its label and link under the body", () => {
+        const interactive = { type: "cta_url", body: { text: "Así se ve" }, action: { name: "cta_url", parameters: { display_text: "Ver en movimiento", url: "https://example.test/preview/1" } } };
+        const link = { ...sent, message: { ...sent.message, interactive, kapso: { ...sent.message.kapso, content: "Así se ve" } } };
+        const [event] = provider.parseWebhook(signed("whatsapp.message.sent", link)) as [MessageEvent];
+        assert.equal(event.message!.text, "Así se ve\nVer en movimiento: https://example.test/preview/1");
     });
 
     test("skips a message with no phone number", () => {
