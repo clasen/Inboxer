@@ -3,7 +3,7 @@ import { deleteCookie, getCookie, getSignedCookie, setCookie, setSignedCookie } 
 import { streamSSE } from "hono/streaming";
 import type { Access } from "../auth.ts";
 import { domainOf, splitAddresses } from "../core/address.ts";
-import { ConflictError, InvalidRequestError, toView, type Mail, type MessageView, type ThreadStatus } from "../core/mail.ts";
+import { ConflictError, InvalidRequestError, reviewVersion, toView, type Mail, type MessageView, type ThreadStatus } from "../core/mail.ts";
 import { CATCHALL, type Actor, type InboxerConfig, type Message, type Session } from "../types.ts";
 import { S } from "./strings.ts";
 import * as V from "./views.ts";
@@ -95,7 +95,7 @@ export function registerUi(app: Hono<UiEnv>, mail: Mail, access: Access, cfg: In
         const shell = session
             ? { draftCount: (await mail.listDrafts(undefined, session.scope)).length, senders: senders(session) }
             : {};
-        return c.html(V.layout(title, body, { theme: theme(c), hue, page: current, signedIn: !!session, fullScreen, ...shell }), status);
+        return c.html(V.layout(title, body, { theme: theme(c), hue, page: current, signedIn: !!session, fullScreen, maxUploadMb: cfg.ui.maxUploadMb, ...shell }), status);
     };
 
     // Sign-in: GET only shows a button, so link previews and scanners do not burn the link.
@@ -156,12 +156,15 @@ export function registerUi(app: Hono<UiEnv>, mail: Mail, access: Access, cfg: In
         });
     }
 
+    const card = (draft: Message, viewer: V.Clock, changed = false) =>
+        V.draftCard(draft, mail.uiCanWrite(draft.mailbox), viewer, mail.outgoingBody(draft), mail.sendFailures.get(draft.id), changed);
+
     /** The card for a draft in whatever state it is now; once sent, its message in the thread. */
     const draftView = async (c: Context<UiEnv>, id: string): Promise<V.View> => {
         const draft = await mail.requireMessage(id, c.get("session").scope);
         if (draft.status === "discarded") return V.draftDone(id, S.discarded);
         if (draft.status !== "draft") return V.messageBubble(shown(toView(draft)), false, draft.html, clock(c));
-        return V.draftCard(draft, mail.uiCanWrite(draft.mailbox), clock(c));
+        return card(draft, clock(c));
     };
 
     app.get("/", async c => {
@@ -187,28 +190,29 @@ export function registerUi(app: Hono<UiEnv>, mail: Mail, access: Access, cfg: In
             c.header("HX-Refresh", "true");
             return c.body(null, 204);
         }
-        const form = { to: draft.to.join(", "), cc: draft.cc.join(", "), subject: draft.subject, text: draft.text };
+        const form = { to: draft.to.join(", "), cc: draft.cc.join(", "), bcc: draft.bcc.join(", "), subject: draft.subject, text: draft.text };
         return c.html(V.draftEditor(draft, form, null, isChat(draft.mailbox)));
     });
 
     app.post("/drafts/:id/save", async c => {
         const id = c.req.param("id");
         const body = await c.req.parseBody();
-        const form = { to: String(body.to ?? ""), cc: String(body.cc ?? ""), subject: String(body.subject ?? ""), text: String(body.text ?? "") };
+        const form = { to: String(body.to ?? ""), cc: String(body.cc ?? ""), bcc: String(body.bcc ?? ""), subject: String(body.subject ?? ""), text: String(body.text ?? "") };
         const actor = uiActor(c.get("session"));
         try {
-            await mail.updateDraft(id, Number(body.version), {
+            const saved = await mail.updateDraft(id, Number(body.version), {
                 to: splitAddresses(form.to),
                 cc: splitAddresses(form.cc),
+                bcc: splitAddresses(form.bcc),
                 subject: form.subject,
                 text: form.text,
             }, actor);
-            if (body.send === "1") await mail.schedule(id, "send", actor);
+            if (body.send === "1") await mail.schedule(id, "send", actor, reviewVersion(saved, String(body.attachment_ids ?? "")));
             c.header("HX-Refresh", "true");
             return c.html(await draftView(c, id));
         } catch (err) {
             if (err instanceof ConflictError) return c.html(V.draftEditor(err.current, form, err.current, isChat(err.current.mailbox)));
-            if (err instanceof InvalidRequestError) return c.html(V.draftDone(id, err.message));
+            if (err instanceof InvalidRequestError) return c.text(err.message, 400);
             throw err;
         }
     });
@@ -221,9 +225,12 @@ export function registerUi(app: Hono<UiEnv>, mail: Mail, access: Access, cfg: In
         return { files: all.filter(f => f.size <= limit), error: over ? `${over.name} ${S.tooLarge} ${cfg.ui.maxUploadMb} MB` : null };
     };
     const attachAll = async (draftId: string, files: File[], actor: Actor) => {
+        const ids: string[] = [];
         for (const file of files) {
-            await mail.attach(draftId, { filename: file.name, contentType: file.type, body: new Uint8Array(await file.arrayBuffer()) }, actor);
+            const draft = await mail.attach(draftId, { filename: file.name, contentType: file.type, body: new Uint8Array(await file.arrayBuffer()) }, actor);
+            ids.push(draft.attachments.at(-1)!.id);
         }
+        return ids.join(".");
     };
 
     app.post("/drafts/:id/attachments", async c => {
@@ -240,16 +247,15 @@ export function registerUi(app: Hono<UiEnv>, mail: Mail, access: Access, cfg: In
     });
 
     // Send, discard and undo answer with the draft's current card, so a late click shows what happened.
-    for (const [path, act] of [
-        ["send", (id: string, actor: Actor) => mail.schedule(id, "send", actor)],
-        ["discard", (id: string, actor: Actor) => mail.schedule(id, "discard", actor)],
-        ["undo", (id: string, actor: Actor) => mail.undo(id, actor)],
-    ] as const) {
+    for (const path of ["send", "discard", "undo"] as const) {
         app.post(`/drafts/:id/${path}`, async c => {
             const id = c.req.param("id");
             try {
-                await act(id, uiActor(c.get("session")));
+                const actor = uiActor(c.get("session"));
+                if (path === "undo") await mail.undo(id, actor);
+                else await mail.schedule(id, path, actor, String((await c.req.parseBody()).version));
             } catch (err) {
+                if (err instanceof ConflictError) return c.html(card(err.current, clock(c), true));
                 if (!(err instanceof InvalidRequestError)) throw err;
             }
             return c.html(await draftView(c, id));
@@ -290,12 +296,12 @@ export function registerUi(app: Hono<UiEnv>, mail: Mail, access: Access, cfg: In
             const stored = await mail.store.requireMessage(m.id);
             return {
                 at: m.date,
-                view: m.status === "draft" ? V.draftCard(stored, mail.uiCanWrite(m.mailbox), viewer) : V.messageBubble(shown(m), people.length > 1, stored.html, viewer),
+                view: m.status === "draft" ? card(stored, viewer) : V.messageBubble(shown(m), people.length > 1, stored.html, viewer),
             };
         }));
         const account = mail.accountOf(thread);
         const chat = isChat(thread.mailbox);
-        const reply = { allowed: account !== CATCHALL && mail.uiCanWrite(thread.mailbox), replyAll: people.length > 1 && !chat };
+        const reply = { allowed: messages.some(m => m.status !== "draft") && account !== CATCHALL && mail.uiCanWrite(thread.mailbox), replyAll: people.length > 1 && !chat };
         return { thread, view: V.threadView(thread, entries, { context, contacts }, { back, filter: inboxFilter(c), own, account, chat, reply, clock: viewer }) };
     };
 
@@ -312,7 +318,7 @@ export function registerUi(app: Hono<UiEnv>, mail: Mail, access: Access, cfg: In
         const scope = c.get("session").scope;
         const { messages } = await mail.getThread(id, scope);
         const latest = messages.filter(m => m.status !== "draft").at(-1);
-        if (!latest) throw new InvalidRequestError("nothing to reply to");
+        if (!latest) throw new InvalidRequestError(S.noReply);
         const reply = await mail.replyTo(latest.id, c.req.query("reply_all") === "1", scope);
         const fields = { to: reply.to.join(", "), cc: reply.cc.join(", "), subject: reply.subject, text: c.req.query("text") ?? "" };
         return c.html(V.replyForm(id, V.inboxQuery(inboxFilter(c)), latest.id, fields));
@@ -331,8 +337,8 @@ export function registerUi(app: Hono<UiEnv>, mail: Mail, access: Access, cfg: In
                 subject: String(body.subject ?? ""),
                 text: String(body.text ?? ""),
             }, actor);
-            await attachAll(draft.id, files, actor);
-            if (body.action === "send") await mail.schedule(draft.id, "send", actor);
+            const ids = await attachAll(draft.id, files, actor);
+            if (body.action === "send") await mail.schedule(draft.id, "send", actor, reviewVersion(draft, ids));
         } catch (err) {
             if (err instanceof InvalidRequestError) return page(c, S.reply, V.message([err.message]), "inbox", 400);
             throw err;
@@ -348,10 +354,11 @@ export function registerUi(app: Hono<UiEnv>, mail: Mail, access: Access, cfg: In
         const { messages } = await mail.getThread(id, actor.scope);
         const latest = messages.filter(m => m.status !== "draft").at(-1);
         const back = `/threads/${id}?${V.inboxQuery(inboxFilter(c))}`;
-        if (!latest || !text.trim()) return c.redirect(back, 303);
+        if (!latest) return c.text(S.noReply, 400);
+        if (!text.trim()) return c.text(S.emptyReply, 400);
         try {
             const draft = await mail.createDraft({ replyToId: latest.id, replyAll: body.reply_all === "1", text }, actor);
-            if (body.action === "send") await mail.schedule(draft.id, "send", actor);
+            if (body.action === "send") await mail.schedule(draft.id, "send", actor, reviewVersion(draft));
         } catch (err) {
             if (err instanceof InvalidRequestError) return page(c, S.reply, V.message([err.message]), "inbox", 400);
             throw err;
@@ -372,8 +379,8 @@ export function registerUi(app: Hono<UiEnv>, mail: Mail, access: Access, cfg: In
                 subject: String(body.subject ?? ""),
                 text: String(body.text ?? ""),
             }, actor);
-            await attachAll(draft.id, files, actor);
-            if (body.action === "send") await mail.schedule(draft.id, "send", actor);
+            const ids = await attachAll(draft.id, files, actor);
+            if (body.action === "send") await mail.schedule(draft.id, "send", actor, reviewVersion(draft, ids));
             return c.redirect(`/threads/${draft.thread_id}?status=all`, 303);
         } catch (err) {
             if (err instanceof InvalidRequestError) return page(c, S.newMail, V.message([err.message]), null, 400);

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, test } from "node:test";
@@ -314,6 +315,198 @@ describe("http", () => {
         await client.close();
     });
 
+    test("mobile review selects the requested draft and protects unfinished mail", { skip: !process.env.CHROME_BIN, timeout: 15000 }, async () => {
+        const cookie = await signIn(h);
+        h.provider.addInbound({ providerId: "one", text: "Contact bob@customer.test" });
+        await webhook(h, [{ type: "message", providerId: "one" }]);
+        const client = await mcpClient(h);
+        const [thread] = (await call(client, "list_threads")).data;
+        const reply_to_id = thread.message_ids[0];
+        await call(client, "set_thread_meta", { thread_id: thread.id, meta: { ticket: 1 } });
+        const { data: first } = await call(client, "create_draft", { reply_to_id, text: "First" });
+        await call(client, "create_draft", { reply_to_id, text: "Second\n".repeat(100) });
+        await client.close();
+        const path = `/drafts/${first.id}`;
+        const html = await (await req(h, path, { cookie })).text();
+
+        // Run against the real browser DOM and shipped scripts without a browser automation dependency.
+        async function checkReview() {
+            const get = (selector: string) => document.querySelector<HTMLElement>(selector)!;
+            const check = (ok: boolean, message: string) => { if (!ok) throw new Error(message); };
+            const first = get(".card.draft").getBoundingClientRect();
+            const messages = get("#messages").getBoundingClientRect();
+            check(first.top >= messages.top && first.bottom <= messages.bottom, "the first draft must be visible");
+            get(".thread-title").click();
+            get("#archive button").focus();
+            check(get("#context").matches(":modal") && get("#context").contains(document.activeElement), "focus escaped context");
+            get("#context button").click();
+            get("#messages [data-compose]").click();
+            const form = get("#compose form") as HTMLFormElement;
+            const files = form.elements.namedItem("files") as HTMLInputElement;
+            const attach = (size: number) => {
+                const transfer = new DataTransfer();
+                transfer.items.add(new File([new Uint8Array(size)], "report.csv"));
+                files.files = transfer.files;
+                files.dispatchEvent(new Event("change", { bubbles: true }));
+            };
+            (get("#compose-to") as HTMLInputElement).value = "first@customer.test";
+            (get("#compose textarea") as HTMLTextAreaElement).value = "Keep me";
+            (get("#compose-subject") as HTMLInputElement).value = "First subject";
+            get("#compose textarea").dispatchEvent(new Event("input", { bubbles: true }));
+            attach(1024 * 1024 + 1);
+            check(!files.files!.length && get("#compose [role=alert]").innerText.includes("report.csv"), "oversized upload");
+            // The server may have a lower upload limit than the page that is still open.
+            get("main").dataset.uploadMb = "2";
+            attach(1024 * 1024 + 1);
+            const rejected = new Promise(resolve => document.addEventListener("htmx:afterRequest", resolve, { once: true }));
+            get("#compose button[value=save]").click();
+            await rejected;
+            check(get("#compose [role=alert]").innerText.includes("report.csv") && new FormData(form).get("text") === "Keep me", "upload rejection lost the message");
+            attach(1);
+            window.confirm = () => false;
+            get("#compose [data-close]").click();
+            check(form.matches("dialog[open] form") && new FormData(form).get("text") === "Keep me", "close lost the message");
+            window.confirm = () => true;
+            const closed = new Promise(resolve => get("#compose").addEventListener("close", resolve, { once: true }));
+            get("#compose [data-close]").click();
+            await closed;
+            get("#messages [data-compose]").click();
+            const next = new FormData(form);
+            check(next.get("to") === "bob@customer.test" && !next.get("text") && !next.get("subject") && !files.files!.length, "stale mail");
+            get("#compose [data-close]").click();
+            const reply = get(".composer textarea") as HTMLTextAreaElement;
+            reply.value = "Unfinished";
+            reply.dispatchEvent(new Event("input", { bubbles: true }));
+            window.confirm = () => false;
+            const navigation = new Promise<boolean>(resolve => document.addEventListener("htmx:beforeRequest",
+                event => resolve(event.defaultPrevented), { once: true }));
+            get(".thread-head .back").click();
+            check(await navigation && reply.value === "Unfinished", "navigation lost the quick reply");
+        }
+
+        const result = Promise.withResolvers<string>();
+        const timeout = setTimeout(() => result.reject(new Error("Browser did not finish the review")), 10000);
+        const server = createServer((request, response) => {
+            if (request.url === path) {
+                response.setHeader("Content-Type", "text/html");
+                response.setHeader("Set-Cookie", cookie + "; Path=/; HttpOnly");
+                response.end(html.replace("</body>", `<script>
+                    window.addEventListener("load", () => (${checkReview.toString()})()
+                        .then(() => "ok", error => error.message)
+                        .then(body => fetch("/result", { method: "POST", body })));
+                </script></body>`));
+            } else if (request.url === "/result") {
+                let message = "";
+                request.on("data", chunk => message += chunk);
+                request.on("end", () => { response.end(); result.resolve(message); });
+            } else h.inboxer.handler(request, response);
+        });
+        await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+        const browser = spawn(process.env.CHROME_BIN!, ["--headless", "--window-size=390,780",
+            `--user-data-dir=${h.dataDir}/browser`, `http://127.0.0.1:${(server.address() as AddressInfo).port}${path}`], { stdio: "ignore" });
+        browser.on("error", result.reject);
+        browser.on("exit", () => result.reject(new Error("Browser exited before checking the UI")));
+        try {
+            assert.equal(await result.promise, "ok");
+        } finally {
+            clearTimeout(timeout);
+            server.close();
+            server.closeAllConnections();
+            if (browser.pid && browser.exitCode === null) {
+                const exited = new Promise(resolve => browser.once("exit", resolve));
+                browser.kill();
+                await exited;
+            }
+        }
+    });
+
+    test("a standalone draft has no reply box and cannot silently accept a quick reply", async () => {
+        const cookie = await signIn(h);
+        const body = new URLSearchParams({ mailbox: "support", to: "ana@customer.test", subject: "Quote", text: "Price", action: "save" });
+        const saved = await req(h, "/compose", { method: "POST", cookie, body });
+        const path = new URL(saved.headers.get("location")!, BASE).pathname;
+        const page = await (await req(h, path, { cookie })).text();
+        assert.doesNotMatch(page, /class="composer"|reply\/full/);
+        assert.match(page, /\/edit"/);
+        const reply = await req(h, path + "/reply", { method: "POST", cookie, body });
+        assert.equal(reply.status, 400);
+    });
+
+    test("a file added after review blocks sending even when the text version still matches", async () => {
+        const cookie = await signIn(h);
+        const client = await mcpClient(h);
+        const { data: draft } = await call(client, "create_draft", {
+            mailbox: "support", to: ["ana@customer.test"], subject: "Quote", text: "Price",
+        });
+        const path = `/drafts/${draft.id}`;
+        const files = new FormData();
+        files.append("files", new File(["amount"], "quote.csv"));
+        await req(h, path + "/attachments", { method: "POST", cookie, body: files });
+        const body = new URLSearchParams({ version: String(draft.version) });
+        const review = await (await req(h, path + "/send", { method: "POST", cookie, body })).text();
+        const [kept] = (await call(client, "list_drafts")).data;
+        await client.close();
+        assert.equal(kept.pending, null);
+        assert.match(review, /quote\.csv/);
+    });
+
+    test("review rejects an outdated or missing version and shows the actual outgoing copies", async t => {
+        const cookie = await signIn(h);
+        const client = await mcpClient(h);
+        t.after(() => client.close());
+        const { data: draft } = await call(client, "create_draft", {
+            mailbox: "support", to: ["ana@customer.test"], subject: "Quote", text: "Price 10",
+        });
+        const path = `/drafts/${draft.id}`;
+        const send = async (version?: string) => (await req(h, path + "/send", {
+            method: "POST", cookie, body: new URLSearchParams(version ? { version } : {}),
+        })).text();
+        await call(client, "update_draft", {
+            id: draft.id, version: 1, bcc: ["copy@customer.test"], html: "<b>Price 20</b>", text: "New price",
+        });
+        for (const version of ["1", undefined]) {
+            const review = await send(version);
+            assert.match(review, /<p [^>]*role="alert"\s*>This draft changed/);
+            assert.match(review, /copy@customer.test/);
+            assert.match(review, /&lt;b&gt;Price 20&lt;\/b&gt;/);
+            assert.doesNotMatch(review, /<b>Price 20<\/b>/);
+            assert.match(review, /&lt;p&gt;-- Support&lt;\/p&gt;/);
+        }
+        assert.equal((await call(client, "list_drafts")).data[0].pending, null);
+        const editor = await (await req(h, path + "/edit", { cookie })).text();
+        assert.match(editor, /copy@customer.test/);
+        const pending = await send("2");
+        assert.match(pending, /Quote/);
+        assert.match(pending, /New price/);
+        assert.match(pending, /copy@customer.test/);
+        await new Promise(resolve => setTimeout(resolve, 120));
+        assert.deepEqual(h.provider.sent[0]!.message.bcc, ["copy@customer.test"]);
+        assert.equal(h.provider.sent[0]!.message.html, "<b>Price 20</b>\n<p>-- Support</p>");
+    });
+
+    test("a failed scheduled send offers a retry of the same draft", async () => {
+        const cookie = await signIn(h);
+        const client = await mcpClient(h);
+        const { data: draft } = await call(client, "create_draft", {
+            mailbox: "support", to: ["ana@customer.test"], subject: "Retry", text: "Hello",
+        });
+        await client.close();
+        const path = `/drafts/${draft.id}`;
+        const attempt = async () => {
+            await req(h, path + "/send", { method: "POST", cookie, body: new URLSearchParams({ version: "1" }) });
+            await new Promise(resolve => setTimeout(resolve, 120));
+            return (await req(h, path + "/card", { cookie })).text();
+        };
+        h.provider.failNextSend = true;
+        const failure = await attempt();
+        assert.match(failure, /role="alert">Send failed\. The provider did not confirm delivery/);
+        assert.doesNotMatch(failure, /provider down/);
+        assert.match(failure, /Retry send/);
+        assert.equal(h.provider.sent.length, 0);
+        assert.doesNotMatch(await attempt(), /Retry send/);
+        assert.deepEqual(h.provider.sent.map(m => m.idempotencyKey), [draft.id]);
+    });
+
     test("editing a draft in the UI detects agent changes and never overwrites silently", async () => {
         const cookie = await signIn(h);
         const client = await mcpClient(h);
@@ -348,7 +541,7 @@ describe("http", () => {
         await new Promise(resolve => setTimeout(resolve, 120));
         assert.equal(h.provider.sent.length, 0, "an undone send never goes out");
 
-        await req(h, `/drafts/${draft.id}/send`, { method: "POST", cookie });
+        await req(h, `/drafts/${draft.id}/send`, { method: "POST", cookie, body: new URLSearchParams({ version: "3" }) });
         assert.equal((await call(client, "update_draft", { id: draft.id, version: 3, text: "late", force: true })).error, true);
         await new Promise(resolve => setTimeout(resolve, 120));
         assert.equal(h.provider.sent[0]!.message.text, "human edit\n\n-- Support");
@@ -675,10 +868,12 @@ describe("http", () => {
     test("a draft shows its addresses whole", async () => {
         const cookie = await signIn(h);
         const client = await mcpClient(h);
-        const draft = (await call(client, "create_draft", { mailbox: "support", to: ["ana@customer.test"], subject: "Link", text: "Download: https://example.com/d?k=1" })).data;
+        const draft = (await call(client, "create_draft", { mailbox: "support", to: ["ana@customer.test"], subject: "Link", text: "Download: https://example.com/d?k=1\nPhoto [https://example.com/receipt.png]\nMore (https://example.com/full/path)" })).data;
         await client.close();
         const body = await (await req(h, `/drafts/${draft.id}/card`, { cookie })).text();
         assert.ok(body.includes('Download: <a href="https://example.com/d?k=1" target="_blank" rel="noopener noreferrer">https://example.com/d?k=1</a>'));
+        assert.ok(body.includes(">https://example.com/receipt.png</a>"));
+        assert.ok(body.includes(">https://example.com/full/path</a>"));
     });
 
     test("events: a signed-in page hears every change to the mail, a signed-out one gets 401", async () => {

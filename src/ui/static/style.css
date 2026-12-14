@@ -154,7 +154,7 @@ body.full .tabbar { display: none; }
     display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto;
     background: var(--soft);
 }
-.thread > :not(.context-panel, .context-backdrop) { grid-column: 1; }
+.thread > :not(.context-panel) { grid-column: 1; }
 .thread-head {
     display: flex; align-items: center; gap: 4px; padding: 8px 6px;
     background: var(--bg); border-bottom: 1px solid var(--line);
@@ -195,11 +195,22 @@ button.thread-title:hover { background: var(--soft); border: none; }
 
 /* A draft in a thread sits on our side as a dashed bubble */
 .messages .card {
-    align-self: flex-end; max-width: 86%; padding: 12px 14px;
+    align-self: flex-end; max-width: 86%; padding: 12px 14px; overflow-wrap: anywhere;
     background: var(--surface); border: 1.5px dashed var(--accent); border-radius: 18px; border-bottom-right-radius: 6px;
 }
 .messages .card.pending, .messages .card.notice { border-style: solid; border-color: var(--line); }
-.messages .card .mailbox, .messages .draft-head .subject { display: none; }
+.messages .card .subject { font-size: 1rem; }
+.messages .card .meta { row-gap: 6px; }
+.messages .card .warn, form > .warn { color: var(--danger); font-size: .875rem; }
+form > .warn { margin: 6px 16px; flex: none; overflow-wrap: anywhere; }
+form > .warn:empty { display: none; }
+.composer > .warn { flex-basis: 100%; margin: 0; }
+.html-source pre { max-height: 30dvh; overflow-y: auto; font-size: .8rem; }
+.messages .card.selected { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (prefers-reduced-motion: no-preference) {
+    .messages .card.selected { animation: highlight 2s forwards; }
+}
+@keyframes highlight { to { outline-color: transparent; } }
 .messages .card .body { margin-top: 10px; }
 .messages .card .actions { justify-content: flex-end; margin-top: 12px; }
 
@@ -219,17 +230,25 @@ button.thread-title:hover { background: var(--soft); border: none; }
 .reply-all input { width: 16px; height: 16px; margin: 0 0 0 14px; flex: none; accent-color: var(--accent); }
 
 /* Context: a side panel on a wide screen, a bottom sheet on a phone */
-.context-panel { display: none; background: var(--bg); }
+.context-panel {
+    position: static; margin: 0; padding: 0; border: none; width: 100%; max-width: none; max-height: none;
+    background: var(--bg); color: var(--fg);
+}
+.context-panel[open] { display: flex; flex-direction: column; }
+.context-panel::backdrop { background: var(--backdrop); }
 .context-head { display: flex; align-items: center; height: 60px; padding: 0 8px 0 16px; }
 .context-head h2 { flex: 1; margin: 0; font-size: 17px; font-weight: 600; }
 .context-body { overflow-y: auto; padding: 0 16px 16px; }
 .context-body section { padding: 14px 0; border-top: 1px solid var(--line); }
 .context-backdrop { display: none; }
-body.context-open .context-panel { display: flex; flex-direction: column; }
 @media (max-width: 899px) {
-    body.context-open .context-backdrop { display: block; position: fixed; inset: 0; z-index: 20; background: var(--backdrop); }
-    body.context-open .context-panel {
-        position: fixed; left: 0; right: 0; bottom: 0; z-index: 21; height: 70dvh;
+    button.thread-title { position: relative; padding-right: 22px; }
+    .context-cue {
+        position: absolute; right: 6px; top: 40%; width: 7px; height: 7px; transform: rotate(45deg);
+        border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+    }
+    .context-panel {
+        position: fixed; inset: auto 0 0; height: 70dvh;
         border-radius: 22px 22px 0 0; box-shadow: 0 -8px 30px rgb(0 0 0 / .25);
         padding-bottom: env(safe-area-inset-bottom);
     }
@@ -246,7 +265,7 @@ body.context-open .context-panel { display: flex; flex-direction: column; }
     .context-btn { display: inline-flex; align-items: center; }
     body.context-open .context-btn { background: var(--chip); }
     body.context-open .thread { grid-template-columns: minmax(0, 1fr) 360px; }
-    body.context-open .context-panel { grid-column: 2; grid-row: 1 / -1; border-left: 1px solid var(--line); min-height: 0; }
+    body.context-open .context-panel { height: 100%; grid-column: 2; grid-row: 1 / -1; border-left: 1px solid var(--line); min-height: 0; }
     .composer { padding: 0 24px 20px; background: none; border: none; }
 }
 @media (max-width: 899px) and (prefers-reduced-motion: no-preference) {
@@ -265,22 +284,26 @@ body.context-open .context-panel { display: flex; flex-direction: column; }
 
 /* Sheets: New mail rises from the bottom on a phone and centers on a wide screen */
 dialog.sheet {
-    margin: auto 0 0; width: 100%; max-width: 100%; height: 70dvh; max-height: 70dvh; padding: 0;
+    margin: auto 0 0; width: 100%; max-width: 100%; height: fit-content; max-height: 100dvh; padding: 0;
     border: none; border-radius: 22px 22px 0 0; background: var(--bg); color: var(--fg);
     box-shadow: 0 -8px 30px rgb(0 0 0 / .25);
 }
 /* Scrolling inside the sheet or over its backdrop stays off the page behind. */
 dialog.sheet:modal { overscroll-behavior: contain; }
 dialog.sheet::backdrop { background: var(--backdrop); overflow: hidden; overscroll-behavior: contain; }
-dialog.sheet form { position: relative; height: 100%; display: flex; flex-direction: column; }
+dialog.sheet form {
+    position: relative; min-height: 70dvh; max-height: 100dvh; display: flex; flex-direction: column;
+    overflow-y: auto; scroll-padding-bottom: calc(61px + env(safe-area-inset-bottom));
+}
 .grabber { width: 40px; height: 5px; border-radius: 999px; background: var(--line); margin: 8px auto 9px; flex: none; }
 .sheet-close { position: absolute; top: 8px; right: 8px; color: var(--muted); z-index: 1; }
 dialog.sheet .field { padding: 0 16px; }
 dialog.sheet .field.compact { padding-right: 60px; margin-top: 12px; }
 dialog.sheet .field output { font-family: var(--mono); font-size: .8rem; padding: 10px 0; }
-dialog.sheet textarea { flex: 1; min-height: 0; margin: 0; padding: 12px 16px; resize: none; }
-dialog.sheet textarea:focus + .sheet-actions { border-top-color: var(--focus); }
+dialog.sheet textarea { flex: 1; min-height: 6rem; margin: 0; padding: 12px 16px; resize: none; }
+dialog.sheet textarea:focus ~ .sheet-actions { border-top-color: var(--focus); }
 .sheet-actions {
+    position: sticky; bottom: 0; background: var(--bg); flex: none;
     display: flex; gap: 8px;
     padding: 8px 12px calc(8px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line);
 }
@@ -292,6 +315,7 @@ dialog.sheet .note { margin: 0 16px 8px; flex: none; }
 .sheet-files { flex: 1; min-width: 0; align-self: center; font-family: var(--mono); font-size: .75rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 @media (min-width: 900px) {
     dialog.sheet { margin: auto; width: 640px; height: min(640px, 80dvh); border-radius: 18px; }
+    dialog.sheet form { height: 100%; min-height: 0; }
     .grabber { visibility: hidden; }
 }
 
@@ -344,6 +368,8 @@ dialog.sheet .note { margin: 0 16px 8px; flex: none; }
 [data-drop].dragging .drop-hint { display: flex; }
 .notice { color: var(--muted); font-family: var(--mono); font-size: .8rem; }
 .pending { position: relative; }
+.pending .body { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.pending-row button { flex: none; }
 .pending-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; font-size: .9rem; }
 .pending-row span { min-width: 0; overflow-wrap: anywhere; color: var(--muted); }
 .pending-row strong { color: var(--fg); font-weight: 500; }
@@ -437,5 +463,7 @@ textarea {
 
 /* iOS zooms into a focused field whose text is under 16px, which pushes the page past the screen edges. */
 @media (pointer: coarse) {
+    .messages .card button, .html-source summary { min-height: 44px; }
+    .html-source summary { display: flex; align-items: center; gap: 4px; margin-top: 4px; }
     :root :is(input, select, textarea) { font-size: 16px; }
 }

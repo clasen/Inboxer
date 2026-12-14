@@ -11,7 +11,90 @@
     }
 }
 
-// New mail opens as a modal sheet, addressed when a mail address in a message opened it; a [data-close] button closes it, and so does a click outside it (closedby="any").
+const settings = () => document.querySelector("main").dataset;
+const dirtyForms = () => document.querySelectorAll("form[data-dirty]");
+const discardChanges = () => window.confirm(settings().discard);
+
+document.addEventListener("input", event => {
+    const form = event.target.form;
+    if (form?.matches("[data-drop], .composer") && !event.target.closest(".draft-files")) form.dataset.dirty = "";
+});
+
+window.addEventListener("beforeunload", event => {
+    if (!dirtyForms().length) return;
+    event.preventDefault();
+    event.returnValue = true;
+});
+
+// Boosted navigation replaces the body without firing beforeunload. A full reply includes the quick reply.
+document.addEventListener("htmx:beforeRequest", event => {
+    const { boosted, elt } = event.detail;
+    if (!boosted && !elt.matches("form[data-drop]")) return;
+    const other = [...dirtyForms()].some(form => form !== elt && !(form.matches(".composer") && elt.querySelector("#reply-to")));
+    if (other && !discardChanges()) event.preventDefault();
+});
+
+document.addEventListener("htmx:beforeOnLoad", event => {
+    const { xhr, elt } = event.detail;
+    const form = elt.closest("form[data-drop], .composer");
+    if (form && xhr.status >= 400) {
+        event.preventDefault();
+        const error = new DOMParser().parseFromString(xhr.responseText, "text/html");
+        form.querySelector(".warn[role=alert]").textContent = error.querySelector(".centered")?.textContent ||
+            (xhr.status === 400 ? error.body.textContent : settings().error);
+        return;
+    }
+    if (xhr.getResponseHeader("HX-Refresh") && elt.matches("form[data-drop]")) {
+        for (const form of dirtyForms()) delete form.dataset.dirty;
+    }
+});
+
+function closeSheet(dialog) {
+    if (!dialog.querySelector("[data-dirty]") || discardChanges()) dialog.close();
+}
+
+document.addEventListener("cancel", event => {
+    if (event.target.matches("dialog.sheet") && event.target.querySelector("[data-dirty]") && !discardChanges()) event.preventDefault();
+}, true);
+
+document.addEventListener("close", event => {
+    const dialog = event.target;
+    if (dialog.id === "compose") {
+        const form = dialog.querySelector("form");
+        form.reset();
+        delete form.dataset.dirty;
+        form.querySelector(".sheet-files").textContent = "";
+        form.querySelector(".warn").textContent = "";
+        form.querySelector(".field button.link").hidden = false;
+        form.querySelector("#compose-cc-row").hidden = true;
+    } else if (dialog.id === "edit-sheet") {
+        dialog.replaceChildren();
+    } else if (dialog.id === "context") {
+        document.body.classList.remove("context-open");
+        for (const button of document.querySelectorAll('[aria-controls="context"]')) button.setAttribute("aria-expanded", "false");
+    }
+}, true);
+
+// The narrow layout uses a native modal. The desktop panel leaves the conversation interactive.
+function toggleContext() {
+    const panel = document.getElementById("context");
+    if (panel.open) return panel.close();
+    document.body.classList.add("context-open");
+    for (const button of document.querySelectorAll('[aria-controls="context"]')) button.setAttribute("aria-expanded", "true");
+    if (getComputedStyle(panel).position === "fixed") {
+        panel.setAttribute("closedby", "any");
+        panel.showModal();
+    } else {
+        panel.setAttribute("closedby", "none");
+        panel.show();
+    }
+}
+
+window.addEventListener("resize", () => {
+    const panel = document.querySelector("#context[open]");
+    if (panel && panel.matches(":modal") !== (getComputedStyle(panel).position === "fixed")) panel.close();
+});
+
 document.addEventListener("click", event => {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
@@ -25,9 +108,9 @@ document.addEventListener("click", event => {
         if (compose.dataset.compose) to.value = compose.dataset.compose;
         (compose.dataset.compose ? dialog.querySelector("#compose-subject") : to).focus();
     } else if (target.closest("[data-close]")) {
-        target.closest("dialog").close();
+        closeSheet(target.closest("dialog"));
     } else if (target.closest("[data-context-toggle]")) {
-        document.body.classList.toggle("context-open");
+        toggleContext();
     }
 });
 
@@ -44,7 +127,7 @@ if (!("closedBy" in HTMLDialogElement.prototype)) {
         pressed = dialog && outside(event, dialog) ? dialog : null;
     });
     document.addEventListener("pointerup", event => {
-        if (pressed?.open && outside(event, pressed)) pressed.close();
+        if (pressed?.open && outside(event, pressed)) closeSheet(pressed);
         pressed = null;
     });
 }
@@ -54,22 +137,34 @@ document.addEventListener("htmx:afterSwap", event => {
     const sheet = event.detail.target;
     if (sheet.id !== "edit-sheet") return;
     if (!sheet.open) sheet.showModal();
+    const conflict = sheet.querySelector("form.conflict");
+    if (conflict) conflict.dataset.dirty = "";
     sheet.querySelector("textarea")?.focus();
 });
 
 document.addEventListener("change", event => {
-    if (event.target.matches("[data-file-names]")) {
-        event.target.closest("form").querySelector(".sheet-files").textContent = [...event.target.files].map(f => f.name).join(", ");
+    const input = event.target;
+    if (!input.matches("[data-drop] input[type=file]")) return;
+    const { uploadMb, tooLarge } = settings();
+    const over = [...input.files].find(file => file.size > Number(uploadMb) * 1024 * 1024);
+    input.form.querySelector(".warn[role=alert]").textContent = over ? `${over.name} ${tooLarge} ${uploadMb} MB` : "";
+    if (over) {
+        input.value = "";
+        event.stopPropagation();
     }
-});
+    if (input.matches("[data-file-names]")) {
+        input.form.querySelector(".sheet-files").textContent = [...input.files].map(f => f.name).join(", ");
+        if (input.files.length) input.form.dataset.dirty = "";
+    }
+}, true);
 
 document.addEventListener("keydown", event => {
-    if (event.key === "Escape") document.body.classList.remove("context-open");
+    if (event.key === "Escape" && !document.querySelector("dialog:modal")) document.querySelector("#context[open]")?.close();
 });
 
 // Cmd+Enter (Ctrl+Enter off a Mac) in a message box presses its form's send button.
 document.addEventListener("keydown", event => {
-    if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey) || !(event.target instanceof HTMLTextAreaElement)) return;
+    if (event.isComposing || event.key !== "Enter" || !(event.metaKey || event.ctrlKey) || !(event.target instanceof HTMLTextAreaElement)) return;
     // A click, so htmx posts the button's own name and value along with the form.
     const send = event.target.form?.querySelector("button[type=submit].primary");
     if (!send) return;
@@ -98,7 +193,15 @@ document.addEventListener("DOMContentLoaded", pageShown);
 // A thread opens at its latest message; a signed-in page listens for changes.
 function pageShown() {
     const messages = document.querySelector("[data-scroll-end]");
-    if (messages) messages.scrollTop = messages.scrollHeight;
+    if (messages) {
+        const selected = document.querySelector('#list a[aria-current="page"][href^="/drafts/"]');
+        const id = selected ? "draft-" + selected.pathname.split("/").pop() : location.hash.slice(1);
+        const draft = id.startsWith("draft-") && document.getElementById(id);
+        if (draft) {
+            draft.scrollIntoView({ block: "start" });
+            draft.classList.add("selected");
+        } else messages.scrollTop = messages.scrollHeight;
+    }
     listen();
 }
 
@@ -135,7 +238,15 @@ async function refresh() {
     const next = new DOMParser().parseFromString(await res.text(), "text/html");
     for (const region of document.querySelectorAll("[data-live]")) {
         const fresh = next.getElementById(region.id);
-        if (!fresh || region.contains(document.activeElement?.closest("input, select, textarea"))) continue;
+        if (!fresh || region.querySelector("[data-dirty]") || region.contains(document.activeElement?.closest("input, select, textarea"))) continue;
+        for (const card of fresh.querySelectorAll(".card.draft")) {
+            const previous = document.getElementById(card.id);
+            if (!previous?.matches(".draft")) continue;
+            const version = el => el.querySelector(".actions")?.getAttribute("hx-vals");
+            if (version(card) !== version(previous) || previous.querySelector(".review-changed:not([hidden])")) {
+                card.querySelector(".review-changed").hidden = false;
+            }
+        }
         const atEnd = region.scrollHeight - region.scrollTop - region.clientHeight < 2;
         const scrollTop = region.scrollTop;
         region.replaceWith(fresh);

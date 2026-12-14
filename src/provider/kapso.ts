@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { bareAddress, formatAddress, phoneAddress } from "../core/address.ts";
 import type { AttachmentMeta } from "../types.ts";
 import {
+    ProviderError,
     WebhookSignatureError,
     type DeliveryStatus,
     type MailProvider,
@@ -86,7 +87,7 @@ export function createKapsoProvider(name: string, config: Record<string, unknown
 
     async function request<T>(method: string, url: string, body?: BodyInit, headers: Record<string, string> = {}): Promise<T> {
         const res = await fetch(url, { method, headers: { "X-API-Key": apiKey, "User-Agent": "inboxer", ...headers }, body });
-        if (!res.ok) throw new Error(`Kapso ${method} ${url} failed: ${res.status} ${await res.text()}`);
+        if (!res.ok) throw new ProviderError(`Kapso returned HTTP ${res.status}.`, `Kapso ${method} ${url} failed: ${res.status} ${await res.text()}`);
         return (await res.json()) as T;
     }
 
@@ -170,12 +171,12 @@ export function createKapsoProvider(name: string, config: Record<string, unknown
             const body: Record<string, unknown> = { messaging_product: "whatsapp", recipient_type: "individual", to: bareAddress(message.to[0]!).slice(1) };
             const [file] = message.attachments;
             if (!file) {
-                if (message.text.length > TEXT_LIMIT) throw new Error(`A WhatsApp text takes up to ${TEXT_LIMIT} characters`);
+                if (message.text.length > TEXT_LIMIT) throw new ProviderError(`A WhatsApp text takes up to ${TEXT_LIMIT} characters`);
                 Object.assign(body, { type: "text", text: { body: message.text } });
             } else {
                 const type = mediaType(file.contentType);
-                if (message.text && type === "audio") throw new Error("A WhatsApp audio message takes no text");
-                if (message.text.length > CAPTION_LIMIT) throw new Error(`A WhatsApp caption takes up to ${CAPTION_LIMIT} characters`);
+                if (message.text && type === "audio") throw new ProviderError("A WhatsApp audio message takes no text");
+                if (message.text.length > CAPTION_LIMIT) throw new ProviderError(`A WhatsApp caption takes up to ${CAPTION_LIMIT} characters`);
                 const media: Record<string, string> = { id: await upload(file) };
                 if (message.text) media.caption = message.text;
                 if (type === "document") media.filename = file.filename;

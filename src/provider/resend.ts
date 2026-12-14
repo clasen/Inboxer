@@ -1,6 +1,7 @@
 import { Webhook, WebhookVerificationError } from "svix";
 import type { AttachmentMeta } from "../types.ts";
 import {
+    ProviderError,
     WebhookSignatureError,
     type DeliveryStatus,
     type MailProvider,
@@ -95,7 +96,7 @@ export function createResendProvider(name: string, config: Record<string, unknow
             body: body === undefined ? undefined : JSON.stringify(body),
         });
         if (!res.ok) {
-            throw new Error(`Resend ${method} ${path} failed: ${res.status} ${await res.text()}`);
+            throw new ProviderError(`Resend returned HTTP ${res.status}.`, `Resend ${method} ${path} failed: ${res.status} ${await res.text()}`);
         }
         return (await res.json()) as T;
     }

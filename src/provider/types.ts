@@ -98,6 +98,15 @@ export interface MailProvider {
 
 export type ProviderFactory = (name: string, config: Record<string, unknown>) => MailProvider;
 
+/** Only expose a controlled reason to reviewers, never a provider response body. */
+export class ProviderError extends Error {
+    readonly reason: string;
+    constructor(reason: string, detail = reason) {
+        super(detail);
+        this.reason = reason;
+    }
+}
+
 export class WebhookSignatureError extends Error {
     constructor(message: string) {
         super(message);

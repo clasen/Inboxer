@@ -175,7 +175,7 @@ type ProviderEvent =
 type DeliveryStatus = "sent" | "delivered" | "read" | "bounced" | "failed";
 ```
 
-`OutboundMessage.attachments` carries the draft's files as `{ filename, contentType, content }`. `ProviderMessage.attachments` lists `{ id, filename, content_type, size, inline, content_id }`; `inline` marks an image embedded in the body by `cid:`. A `ProviderMessage` has a `direction`: `out` ones were sent on the account by anyone, and Inboxer stores those it did not send itself, so a thread shows the whole conversation. A message event may carry the message; without it Inboxer calls `getMessage`. `send()` must not deliver twice for the same `idempotencyKey`. Inboxer uses the draft id, so retrying a failed send is safe. Pass your own implementations with `createInboxer(cfg, { providers: { <name>: instance } })`. All the types above are exported from `inboxer`.
+`OutboundMessage.attachments` carries the draft's files as `{ filename, contentType, content }`. `ProviderMessage.attachments` lists `{ id, filename, content_type, size, inline, content_id }`; `inline` marks an image embedded in the body by `cid:`. A `ProviderMessage` has a `direction`: `out` ones were sent on the account by anyone, and Inboxer stores those it did not send itself, so a thread shows the whole conversation. A message event may carry the message; without it Inboxer calls `getMessage`. `send()` must not deliver twice for the same `idempotencyKey`. Inboxer passes the draft ID as the key on every attempt. Providers that honor it can prevent duplicate deliveries. Pass your own implementations with `createInboxer(cfg, { providers: { <name>: instance } })`. All the types above are exported from `inboxer`.
 
 ### Resend
 
@@ -228,7 +228,9 @@ A WhatsApp number becomes a mailbox whose contacts are phone numbers. Inboxer mi
 1. In Kapso, add a webhook of kind `kapso` on the phone number, pointing at `<publicUrl>/webhooks/<name>` (here `/webhooks/whatsapp`), with the events `whatsapp.message.received`, `whatsapp.message.sent`, `whatsapp.message.delivered`, `whatsapp.message.read` and `whatsapp.message.failed`. A number takes several webhooks, so one that already feeds a bot stays as it is. Its secret is `webhookSecret`.
 2. `apiKey` is a Kapso API key and `phoneNumberId` the number's id.
 
-The first sync reads the line's whole history, so conversations that began before Inboxer was attached are there. A reply is plain text, or one file with the text as its caption. WhatsApp only delivers free text within 24 hours of the person's last message; after that the send fails and the message shows as `failed`. Templates and starting a chat from the review UI are not supported. The Cloud API takes no idempotency key, so a send whose response was lost can repeat on retry.
+The first sync reads the line's whole history, so conversations that began before Inboxer was attached are there. A reply is plain text, or one file with the text as its caption. Each chat stays with one phone number. To reach a different number, start a separate conversation through MCP. Inboxer rejects changes to a chat draft's recipient, even with `force: true`.
+
+WhatsApp only delivers free text within 24 hours of the person's last message. Templates and starting a chat from the review UI are not supported. If delivery is uncertain, check the conversation before retrying. The Cloud API takes no idempotency key, so a retry can send a second copy.
 
 ## MCP
 
@@ -329,18 +331,28 @@ The UI is server-rendered with Hono and htmx, without a front-end build, and wor
   <img src="docs/screenshots/mobile-compose-dark.png" width="24%" alt="New mail">
 </p>
 
-- **Drafts:** pending drafts newest first, with mailbox, recipient and who wrote them. Opening one shows it at the end of its thread with the agent's note, Edit, Send and Discard. Send and Discard happen after `ui.undoSec` seconds, with an Undo button meanwhile; the wait runs on the server, so closing the tab does not cancel it and a restart resumes it. Agents cannot change a draft during that window.
-- **Editing:** Edit opens the draft in a sheet with To, Cc, Subject and a plain-text body, and Save or Save & Send. Attach files with the paperclip or by dropping them on the sheet; they go out with the message. HTML is generated from the text at send time, with the mailbox signature. If the agent changed the draft while you were editing, saving shows both versions instead of overwriting. Your edits mark the draft `edited_by_human`, so agents leave it alone.
-- **Inbox:** threads per mailbox, filtered by mailbox and by pending (unanswered), all or archived.
-- **Thread:** messages oldest to newest as chat bubbles, yours on one side and theirs on the other, as plain text. Incoming HTML is never rendered. Images, embedded ones included, show as thumbnails under the message and other attachments as file links. Only common image types and PDFs open in the browser, sandboxed; everything else downloads. **Context** shows what agents stored for the thread and its participants.
-- **Replying:** the box under the thread sends a quick reply, to the sender or to everyone. The **+** button opens the full reply, with Cc, Subject and attachments. **New mail** starts a conversation from any mailbox you can send from.
-- **Devices:** the browsers signed in, each with a Revoke button.
+### Review and send a draft
 
-On a phone, navigation moves to a bottom tab bar and editors open as bottom sheets.
+**Drafts** lists pending drafts newest first. Select one to jump to it in the conversation, even when the thread has several drafts. Check the agent's note, To, Cc, Bcc, subject, attachments and message body with its signature. **Outgoing HTML** shows the exact HTML source, including the mailbox signature. Custom HTML starts expanded. The UI displays the source as text and never runs it.
+
+**Edit** opens a plain-text editor. For email, you can change recipients, including existing blind copies, and attach files with the paperclip or by dropping them onto the editor. Saving replaces custom HTML with HTML generated from your text and marks the draft `edited_by_human`. If someone changed the draft while you were editing, you can compare the saved version with your edits before saving again.
+
+**Send** and **Discard** check the version and attachments you reviewed. If either changed, Inboxer shows the current draft for another review. During the `ui.undoSec` countdown, choose **Undo** to cancel. A pending send shows the recipients, subject and a message excerpt. Closing the tab leaves the countdown running on the server. A restart resumes it.
+
+If the provider rejects a send or fails to confirm it, the draft stays available with an error and **Retry send**. Retrying uses the same draft ID. The error notice lasts until the next attempt or a server restart. Check for an earlier delivery before retrying a WhatsApp message.
+
+### Read and reply
+
+- **Inbox** filters threads by mailbox and status. Choose Pending, All or Archived.
+- **Threads** show messages oldest first as plain text. Incoming HTML never runs. Images appear as thumbnails. Common image types and PDFs open in a sandbox, and other attachments download.
+- **Context** shows notes and metadata for the thread and its participants. On a phone, tap the thread heading to open the panel. Keyboard focus stays inside until you close it.
+- **Reply** appears once the thread has a sent or received message. Reply to the sender or everyone, or choose **+** for Cc, subject and attachments. For a thread with only a draft, use **Edit**.
+- **New mail** starts a fresh message from a mailbox you can send from. Closing an editor or navigating away with unsaved changes prompts you to confirm. If a file exceeds `ui.maxUploadMb`, the editor keeps your text so you can choose another file.
+- **Devices** lists signed-in browsers and lets you revoke access.
 
 ![The context panel in the light theme](docs/screenshots/desktop-context-light.png)
 
-The theme follows the system setting; **Settings** has a System / Light / Dark switch, a time zone and a 12- or 24-hour clock, each stored in a cookie on that device, and Log out. Dates follow the browser's time zone and clock until Settings pins them. Every UI string lives in `src/ui/strings.ts`.
+The theme follows the system setting; **Settings** has a System / Light / Dark switch, a time zone and a 12- or 24-hour clock, each stored in a cookie on that device, and Log out. Dates follow the browser's time zone and clock until Settings pins them. The main UI labels live in `src/ui/strings.ts`.
 
 ### Signing in
 
@@ -399,11 +411,14 @@ npx skills add https://github.com/clasen/Inboxer --skill inboxer
 ## Development
 
 ```bash
+npm run typecheck # checks the TypeScript sources
 npm test          # Node.js test runner
 npm run test:bun  # the same suite under Bun
 npm run build     # compiles to dist/
 npm run preview   # the review UI on dummy data, nothing is sent
 ```
+
+Set `CHROME_BIN` to the executable path of Chrome or Chromium to include the mobile review test in either suite. It runs headless with a temporary profile and a local fake mail provider. Without `CHROME_BIN`, that test is skipped.
 
 ## License
 

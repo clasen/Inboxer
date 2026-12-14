@@ -2,7 +2,7 @@ import { crc32 } from "node:zlib";
 import { html, raw } from "hono/html";
 import type { HtmlEscapedString } from "hono/utils/html";
 import { bareAddress } from "../core/address.ts";
-import type { MessageView } from "../core/mail.ts";
+import { reviewVersion, type MessageView } from "../core/mail.ts";
 import { decodeEntities, htmlToText } from "../core/text.ts";
 import { type Contact, type Context, type Message, type Session, type Thread } from "../types.ts";
 import { ASSETS } from "./assets.ts";
@@ -119,6 +119,7 @@ export interface LayoutOptions {
     senders?: Mailbox[];
     /** Thread pages fill the screen on a phone, so the tab bar gives way to the reply box. */
     fullScreen?: boolean;
+    maxUploadMb?: number;
 }
 
 export function layout(title: string, body: View, opts: LayoutOptions): View {
@@ -148,7 +149,7 @@ ${when(opts.signedIn, () => h`<aside class="sidebar">
   </nav>
   <nav class="side-nav side-end" aria-label="${S.navSettings}">${link("settings", "/settings", S.navSettings, "settings")}</nav>
 </aside>`)}
-<main>${body}</main>
+<main data-upload-mb="${opts.maxUploadMb}" data-too-large="${S.tooLarge}" data-discard="${S.discardChanges}" data-error="${S.error}">${body}</main>
 ${when(opts.signedIn, () => h`<nav class="tabbar" id="tabbar" data-live aria-label="${S.mainNav}">
   ${link("drafts", "/", S.navDrafts, "drafts", count)}
   ${link("inbox", "/inbox", S.navInbox, "inbox")}
@@ -189,7 +190,7 @@ function mailForm(id: string, action: string, f: { head: View; headIsRow?: boole
     <div class="field ${f.headIsRow ? "" : "compact"}">
       <label for="${id}-to">${S.to}</label>
       <input id="${id}-to" name="to" value="${f.to}" autocomplete="off" required>
-      ${when(!f.cc, () => h`<button type="button" class="link" onclick="this.remove();var r=document.getElementById('${id}-cc-row');r.hidden=false;r.querySelector('input').focus()">${S.cc}</button>`)}
+      ${when(!f.cc, () => h`<button type="button" class="link" onclick="this.hidden=true;var r=document.getElementById('${id}-cc-row');r.hidden=false;r.querySelector('input').focus()">${S.cc}</button>`)}
     </div>
     <div class="field" id="${id}-cc-row" ${raw(f.cc ? "" : "hidden")}>
       <label for="${id}-cc">${S.cc}</label>
@@ -200,6 +201,7 @@ function mailForm(id: string, action: string, f: { head: View; headIsRow?: boole
       <input id="${id}-subject" name="subject" value="${f.subject}" required>
     </div>
     <textarea name="text" aria-label="${S.body}" required>${f.text}</textarea>
+    <p class="warn" role="alert"></p>
     <div class="sheet-actions">
       <label class="icon-btn">${icon("attach")}<input type="file" name="files" multiple class="visually-hidden" aria-label="${S.attach}" data-file-names></label>
       <output class="sheet-files"></output>
@@ -318,7 +320,7 @@ function linked(text: string, compact = false, labels: RegExp[] = []): View {
         const enclosed = !!opening && !!closing && closing[1] === CLOSERS[opening[1]!];
         const bracket = enclosed ? last + opening.index : match.index;
         const close = enclosed ? end + closing[0].length - 1 : end;
-        if (web && enclosed && opening[1] === "[" && IMAGE_PATH.test(address.split(/[?#]/)[0]!)) {
+        if (compact && web && enclosed && opening[1] === "[" && IMAGE_PATH.test(address.split(/[?#]/)[0]!)) {
             parts.push(h`${text.slice(last, bracket).trimEnd()}`);
             last = close + 1;
             continue;
@@ -333,7 +335,7 @@ function linked(text: string, compact = false, labels: RegExp[] = []): View {
         const open = h`<a href="${url}" target="_blank" rel="noopener noreferrer"`;
         if (named) parts.push(h`${stem.slice(0, named.index)}${open}>${named[0].replace(/\s+/g, " ")}</a>`);
         else if (!web) parts.push(h`${before}<a href="mailto:${address}" data-compose="${address}">${address}</a>`);
-        else if (labelled) parts.push(h`${before}${open}>${url.split("/")[2]}</a>`);
+        else if (compact && labelled) parts.push(h`${before}${open}>${url.split("/")[2]}</a>`);
         else if (compact) parts.push(h`${before}${open} class="address">${url.replace(/^https?:\/\//, "").split(/[?#]/)[0]!.replace(/\/$/, "")}</a>`);
         else parts.push(h`${before}${open}>${url}</a>`);
         const below = lead.slice(stem.length).includes("\n");
@@ -408,6 +410,10 @@ function contextSections(rows: ReturnType<typeof contextRows>): View {
 </section>`));
 }
 
+function draftCopies(d: Message): View {
+    return h`${when(d.cc.length, () => h`<span>${S.cc}: ${d.cc.join(", ")}</span>`)}${when(d.bcc.length, () => h`<span>${S.bcc}: ${d.bcc.join(", ")}</span>`)}`;
+}
+
 /** A send or discard in its undo window; reloads itself when the window closes. */
 function pendingCard(d: Message): View {
     const left = Math.max(0, Date.parse(d.pending!.at) - Date.now());
@@ -416,12 +422,15 @@ function pendingCard(d: Message): View {
     <span>${d.pending!.action === "send" ? h`${S.sending} <strong>${d.to.join(", ")}</strong>` : S.discarding}</span>
     <button hx-post="/drafts/${d.id}/undo" hx-target="#draft-${d.id}" hx-swap="outerHTML">${S.undo}</button>
   </div>
+  ${when(d.pending!.action === "send", () => h`<div class="meta">${draftCopies(d)}</div>
+    ${when(d.subject, () => h`<div class="subject">${d.subject}</div>`)}
+    <pre class="body">${d.text}</pre>`)}
   <i class="countdown" style="animation-duration: ${left}ms"></i>
 </article>`;
 }
 
 /** A draft for review, on our side of its thread; without actions where the session can only read. */
-export function draftCard(d: Message, canAct: boolean, clock: Clock): View {
+export function draftCard(d: Message, canAct: boolean, clock: Clock, body: { text: string; html: string | null }, failure?: string, changed = false): View {
     if (d.pending) return pendingCard(d);
     return h`<article class="card draft" id="draft-${d.id}">
   <div class="meta">
@@ -429,17 +438,23 @@ export function draftCard(d: Message, canAct: boolean, clock: Clock): View {
     ${mailboxBadge(draftAccount(d))}
     <span>${d.edited_by_human ? S.editedByHuman : S.byAgent} · ${formatDate(d.created_at, clock)}</span>
   </div>
+  <p class="warn review-changed" role="alert"${raw(changed ? "" : " hidden")}>${S.reviewChanged}</p>
+  ${when(failure, () => h`<p class="warn" role="alert">${S.sendFailed}. ${failure}</p>`)}
   <div class="draft-head">
-    <div class="meta"><span>${S.to}: <strong>${d.to.join(", ")}</strong></span>${when(d.cc.length, () => h`<span>${S.cc}: ${d.cc.join(", ")}</span>`)}</div>
+    <div class="meta"><span>${S.to}: <strong>${d.to.join(", ")}</strong></span>${draftCopies(d)}</div>
     ${when(d.subject, () => h`<div class="subject">${d.subject}</div>`)}
   </div>
   ${when(d.note, () => h`<div class="note">${d.note}</div>`)}
-  <pre class="body">${linked(d.text)}</pre>
+  <pre class="body">${linked(body.text)}</pre>
+  ${when(body.html !== null, () => h`<details class="html-source" ${raw(d.html !== null ? "open" : "")}>
+    <summary>${S.htmlSource}</summary>
+    <pre class="body"><code>${body.html}</code></pre>
+  </details>`)}
   ${attachments(d)}
-  ${when(canAct, () => h`<div class="actions">
+  ${when(canAct, () => h`<div class="actions" hx-vals="${JSON.stringify({ version: reviewVersion(d) })}">
     <button class="danger" hx-post="/drafts/${d.id}/discard" hx-target="#draft-${d.id}" hx-swap="outerHTML">${S.discard}</button>
     <button hx-get="/drafts/${d.id}/edit" hx-target="#edit-sheet" hx-swap="innerHTML">${S.edit}</button>
-    <button class="primary" hx-post="/drafts/${d.id}/send" hx-target="#draft-${d.id}" hx-swap="outerHTML">${S.send}</button>
+    <button class="primary" hx-post="/drafts/${d.id}/send" hx-target="#draft-${d.id}" hx-swap="outerHTML">${failure ? S.retrySend : S.send}</button>
   </div>`)}
 </article>`;
 }
@@ -447,6 +462,7 @@ export function draftCard(d: Message, canAct: boolean, clock: Clock): View {
 export interface DraftForm {
     to: string;
     cc: string;
+    bcc: string;
     subject: string;
     text: string;
 }
@@ -464,7 +480,7 @@ export function draftEditor(d: Message, form: DraftForm, conflict: Message | nul
     <p class="warn">${S.conflictTitle}</p>
     <details>
       <summary>${S.currentVersion}</summary>
-      <div class="meta"><span>${S.to}: ${conflict!.to.join(", ")}</span>${when(conflict!.cc.length, () => h`<span>${S.cc}: ${conflict!.cc.join(", ")}</span>`)}</div>
+      <div class="meta"><span>${S.to}: ${conflict!.to.join(", ")}</span>${draftCopies(conflict!)}</div>
       <div class="subject">${conflict!.subject}</div>
       <pre class="body">${linked(conflict!.text)}</pre>
     </details>
@@ -472,18 +488,24 @@ export function draftEditor(d: Message, form: DraftForm, conflict: Message | nul
   <input type="hidden" name="version" value="${version}">
   <div class="field">
     <label for="to-${d.id}">${S.to}</label>
-    <input id="to-${d.id}" name="to" value="${form.to}" autocomplete="off" required>
+    <input id="to-${d.id}" name="to" value="${form.to}" autocomplete="off" required ${raw(chat ? "readonly" : "")}>
     ${when(!chat && !form.cc, () => h`<button type="button" class="link" onclick="this.remove();var r=document.getElementById('cc-row-${d.id}');r.hidden=false;r.querySelector('input').focus()">${S.cc}</button>`)}
   </div>
   ${when(!chat, () => h`<div class="field" id="cc-row-${d.id}" ${raw(form.cc ? "" : "hidden")}>
     <label for="cc-${d.id}">${S.cc}</label>
     <input id="cc-${d.id}" name="cc" value="${form.cc}" autocomplete="off">
   </div>
+  ${when(form.bcc || d.bcc.length, () => h`<div class="field">
+    <label for="bcc-${d.id}">${S.bcc}</label>
+    <input id="bcc-${d.id}" name="bcc" value="${form.bcc}" autocomplete="off">
+  </div>`)}
   <div class="field">
     <label for="subject-${d.id}">${S.subject}</label>
     <input id="subject-${d.id}" name="subject" value="${form.subject}" required>
   </div>`)}
+  ${when(d.html !== null, () => h`<p class="note">${S.replaceHtml}</p>`)}
   <textarea id="text-${d.id}" name="text" aria-label="${S.body}" required>${form.text}</textarea>
+  <p class="warn" role="alert"></p>
   <div class="sheet-actions">
     ${draftFiles(d, null)}
     <button type="submit">${S.save}</button>
@@ -494,7 +516,8 @@ export function draftEditor(d: Message, form: DraftForm, conflict: Message | nul
 
 /** The editor's attachment list with remove buttons, and the picker that drag and drop also feeds. */
 export function draftFiles(d: Message, error: string | null): View {
-    return h`<div class="draft-files" id="files-${d.id}">
+    return h`<div class="draft-files" id="files-${d.id}" hx-disabled-elt="#edit-sheet button[type=submit]">
+  <input type="hidden" name="attachment_ids" value="${d.attachments.map(a => a.id).join(".")}">
   <label class="icon-btn">${icon("attach")}<input type="file" name="files" multiple class="visually-hidden" aria-label="${S.attach}" hx-post="/drafts/${d.id}/attachments" hx-encoding="multipart/form-data" hx-trigger="change" hx-target="#files-${d.id}" hx-swap="outerHTML" hx-include="this"></label>
   ${join(d.attachments.map(a => h`<span class="file"><span>${a.filename}</span><span class="size">${formatSize(a.size)}</span><button type="button" class="link" aria-label="${S.remove} ${a.filename}" hx-post="/drafts/${d.id}/attachments/${a.id}/remove" hx-target="#files-${d.id}" hx-swap="outerHTML">×</button></span>`))}
   ${when(error, () => h`<p class="warn">${error}</p>`)}
@@ -623,24 +646,24 @@ export function threadView(thread: Thread, entries: ThreadEntry[], ctx: ContextV
   <header class="thread-head">
     <a class="icon-btn back" href="${opts.back}" aria-label="${S.back}">${icon("back")}</a>
     ${rows.length
-        ? h`<button type="button" class="thread-title" data-context-toggle aria-controls="context">${title}</button>`
+        ? h`<button type="button" class="thread-title" data-context-toggle aria-controls="context" aria-expanded="false">${title}<span class="context-cue" aria-hidden="true"></span></button>`
         : h`<div class="thread-title">${title}</div>`}
-    ${when(rows.length, () => h`<button type="button" class="context-btn" data-context-toggle aria-controls="context">${S.context}</button>`)}
+    ${when(rows.length, () => h`<button type="button" class="context-btn" data-context-toggle aria-controls="context" aria-expanded="false">${S.context}</button>`)}
     ${archiveButton(thread)}
   </header>
   <div class="messages" id="messages" data-live data-scroll-end>${join(items)}</div>
-  ${when(opts.reply.allowed, () => h`<form class="composer" method="post" action="/threads/${thread.id}/reply?${query}">
+  <div id="reply-box" data-live>${when(opts.reply.allowed, () => h`<form class="composer" method="post" action="/threads/${thread.id}/reply?${query}">
     ${when(opts.reply.replyAll, () => h`<label class="reply-all"><input type="checkbox" name="reply_all" value="1">${S.replyAll}</label>`)}
     ${when(!opts.chat, () => h`<button type="button" class="icon-btn" aria-label="${S.fullReply}" title="${S.fullReply}" hx-get="/threads/${thread.id}/reply/full?${query}" hx-include="closest form" hx-target="#edit-sheet" hx-swap="innerHTML">${icon("plus")}</button>`)}
+    <p class="warn" role="alert"></p>
     <textarea name="text" rows="1" aria-label="${S.reply}" placeholder="${S.reply}…" required></textarea>
     <button type="submit" name="action" value="save" class="icon-btn" aria-label="${S.saveDraft}" title="${S.saveDraft}">${icon("drafts")}</button>
     <button type="submit" name="action" value="send" class="primary send" aria-label="${S.send}" title="${S.send}">${icon("send")}</button>
-  </form>`)}
-  ${when(rows.length, () => h`<aside class="context-panel" id="context" aria-label="${S.context}">
+  </form>`)}</div>
+  ${when(rows.length, () => h`<dialog class="context-panel" closedby="any" id="context" aria-label="${S.context}">
     <div class="context-head"><h2>${S.context}</h2><button type="button" class="icon-btn" data-context-toggle aria-label="${S.close}">${icon("close")}</button></div>
     <div class="context-body">${contextSections(rows)}</div>
-  </aside>
-  <div class="context-backdrop" data-context-toggle></div>`)}
+  </dialog>`)}
 </div>`;
 }
 

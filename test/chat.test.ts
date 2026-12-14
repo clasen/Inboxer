@@ -73,6 +73,19 @@ describe("chat mailbox", () => {
         assert.notEqual(fresh.thread_id, sent.thread_id);
     });
 
+    test("a chat draft cannot bring another phone number into the thread", async () => {
+        const replyToId = await receive("first");
+        const other = "+5491166660000";
+        const draft = await h.mail.createDraft({ replyToId, text: "Hi" }, agent);
+        await assert.rejects(h.mail.updateDraft(draft.id, draft.version, { to: [other] }, human), InvalidRequestError);
+        await assert.rejects(h.mail.createDraft({ replyToId, to: [other], text: "Hi" }, agent), InvalidRequestError);
+        const edited = await h.mail.updateDraft(draft.id, draft.version, { to: ["+54 9 11 5555-0000"], text: "Hello" }, human);
+        assert.deepEqual(edited.to, [LUCIA]);
+        const next = await receive("other", {}, `Bruno <${other}>`);
+        assert.notEqual((await h.store.requireMessage(next)).thread_id, draft.thread_id);
+        assert.deepEqual((await h.store.requireThread(draft.thread_id)).participants.sort(), [LINE, LUCIA]);
+    });
+
     test("rejects what a chat cannot carry", async () => {
         const base = { mailbox: "line", to: [LUCIA], text: "Hola" };
         await assert.rejects(h.mail.createDraft({ ...base, subject: "Hi" }, agent), InvalidRequestError);
@@ -135,7 +148,7 @@ describe("chat mailbox, read-only in the UI", () => {
         await assert.rejects(h.mail.createDraft({ replyToId: inbound, text: "Hola" }, human), /read-only/);
 
         const draft = await h.mail.createDraft({ replyToId: inbound, text: "Hola" }, agent);
-        await assert.rejects(h.mail.schedule(draft.id, "send", human), /read-only/);
+        await assert.rejects(h.mail.schedule(draft.id, "send", human, String(draft.version)), /read-only/);
         await assert.rejects(h.mail.updateDraft(draft.id, draft.version, { text: "Chau" }, human), /read-only/);
         await assert.rejects(h.mail.discardDraft(draft.id, human), /read-only/);
 
@@ -208,6 +221,14 @@ describe("chat over http", () => {
         const [draft] = (await call("list_drafts", { mailbox: "line" })).data;
         const editor = await (await page(cookie, `/drafts/${draft.id}/edit`)).text();
         assert.doesNotMatch(editor, /name="subject"|name="cc"/);
+        assert.match(editor, /name="to"[^>]+readonly/);
+        const changed = await page(cookie, `/drafts/${draft.id}/save`, {
+            method: "POST", body: new URLSearchParams({ version: String(draft.version), to: "+5491166660000", text: "Hola", send: "1" }),
+        });
+        assert.equal(changed.status, 400);
+        const [kept] = (await call("list_drafts", { mailbox: "line" })).data;
+        assert.deepEqual(kept.to, [LUCIA]);
+        assert.equal(kept.pending, null);
     });
 
     test("a read-only mailbox has no reply box and no draft actions", async () => {

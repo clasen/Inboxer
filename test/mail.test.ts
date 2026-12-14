@@ -297,9 +297,9 @@ describe("mail core", () => {
         const send = await h.mail.createDraft({ mailbox: "support", to: ["ana@customer.test"], subject: "Hi", text: "one" }, agent);
         const drop = await h.mail.createDraft({ mailbox: "support", to: ["bob@other.test"], subject: "Hi", text: "two" }, agent);
 
-        await h.mail.schedule(drop.id, "discard", human);
+        await h.mail.schedule(drop.id, "discard", human, String(drop.version));
         await h.mail.undo(drop.id, human);
-        await h.mail.schedule(send.id, "send", human);
+        await h.mail.schedule(send.id, "send", human, String(send.version));
         h.mail.stopPending();
         await wait();
         assert.equal(h.provider.sent.length, 0, "nothing runs while the process is down");

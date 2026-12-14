@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { tokenize } from "deepbase/plugins/search";
-import type { DeliveryStatus, MailProvider, ProviderEvent, ProviderKind, ProviderMessage } from "../provider/types.ts";
+import { ProviderError, type DeliveryStatus, type MailProvider, type ProviderEvent, type ProviderKind, type ProviderMessage } from "../provider/types.ts";
 import { reaches } from "../config.ts";
 import { NotFoundError, nid, type Store } from "../store.ts";
 import { CATCHALL, type Actor, type Contact, type Context, type AttachmentMeta, type InboxerConfig, type MailboxConfig, type Message, type MetaValue, type PendingAction, type Scope, type Thread } from "../types.ts";
@@ -34,6 +34,11 @@ function chatRecipient(to: string[]): string[] {
     const phone = phoneAddress(to[0]!);
     if (!phone) throw new InvalidRequestError(`"${to[0]}" is not a phone number`);
     return [phone];
+}
+
+/** Attachments can change independently of the version used for text edits. */
+export function reviewVersion(draft: Message, files = draft.attachments.map(a => a.id).join(".")): string {
+    return files ? `${draft.version}.${files}` : String(draft.version);
 }
 
 export type ThreadStatus = "unanswered" | "all" | "archived";
@@ -110,6 +115,7 @@ export class Mail {
     readonly cfg: InboxerConfig;
     private readonly ownAddresses: Set<string>;
     private readonly domains: Set<string>;
+    readonly sendFailures = new Map<string, string>();
     private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
     private readonly files: AttachmentFiles;
     /** Fires "change" after every write, so open pages can refresh. */
@@ -544,6 +550,12 @@ export class Mail {
         if (input.replyToId) {
             const original = await this.requireMessage(input.replyToId, actor.scope);
             const defaults = this.replyDefaults(original, input, !!input.replyAll && !input.cc);
+            if (this.kindOf(original.mailbox) === "chat" || this.kindOf(defaults.mailbox) === "chat") {
+                const counterpart = original.direction === "in" ? [original.from] : original.to;
+                if (defaults.mailbox !== original.mailbox || chatRecipient(defaults.to)[0] !== chatRecipient(counterpart)[0]) {
+                    throw new InvalidRequestError("A chat reply must stay in the same conversation");
+                }
+            }
             mailbox = defaults.mailbox;
             sender = defaults.sender;
             to = defaults.to;
@@ -632,6 +644,7 @@ export class Mail {
             if (actor.kind !== "ui" && draft.edited_by_human && !force) {
                 throw new InvalidRequestError(`Draft ${id} was edited by a human; pass force to overwrite it`);
             }
+            const recipient = draft.to[0];
             const changed = Object.keys(patch).filter(k => patch[k as keyof DraftPatch] !== undefined);
             Object.assign(draft, Object.fromEntries(changed.map(k => [k, patch[k as keyof DraftPatch]])));
             if (this.provider(draft.provider).kind === "chat") {
@@ -639,6 +652,7 @@ export class Mail {
                     throw new InvalidRequestError(`Draft ${id} is a chat message: plain text to one phone number`);
                 }
                 draft.to = chatRecipient(draft.to);
+                if (draft.to[0] !== recipient) throw new InvalidRequestError("A chat draft cannot change recipients");
             }
             if (actor.kind === "ui") {
                 draft.edited_by_human = true;
@@ -658,6 +672,7 @@ export class Mail {
 
     private async discardDraftUnlocked(id: string, actor: Actor): Promise<void> {
         const draft = await this.requireDraft(id, actor);
+        this.sendFailures.delete(id);
         draft.status = "discarded";
         draft.pending = null;
         await this.store.putMessage(draft);
@@ -706,9 +721,10 @@ export class Mail {
     // Undo window: a human's send or discard waits `ui.undoSec` and survives a restart.
 
     /** Starts the undo window for a send or discard. Calling it again keeps the first one. */
-    schedule(id: string, action: PendingAction["action"], actor: Actor): Promise<Message> {
+    schedule(id: string, action: PendingAction["action"], actor: Actor, version: string): Promise<Message> {
         return this.write(async () => {
             const draft = await this.requireDraft(id, actor);
+            if (reviewVersion(draft) !== version) throw new ConflictError(draft);
             if (!draft.pending) {
                 draft.pending = { action, at: new Date(Date.now() + this.cfg.ui.undoSec * 1000).toISOString(), by: actor.name };
                 await this.store.putMessage(draft);
@@ -755,7 +771,7 @@ export class Mail {
         }, delay));
     }
 
-    /** A failed send leaves a plain pending draft, so the reviewer sees it was not sent. */
+    /** A failed delivery remains editable and can be retried with the same idempotency key. */
     private runPending(id: string): Promise<void> {
         this.timers.delete(id);
         return this.write(async () => {
@@ -765,8 +781,8 @@ export class Mail {
             const actor: Actor = { kind: "ui", name: by, scope: null };
             draft.pending = null;
             await this.store.putMessage(draft);
-            if (action === "send") await this.sendDraftUnlocked(id, actor);
-            else await this.discardDraftUnlocked(id, actor);
+            if (action === "discard") return this.discardDraftUnlocked(id, actor);
+            await this.sendDraftUnlocked(id, actor);
         });
     }
 
@@ -774,13 +790,20 @@ export class Mail {
         return this.write(() => this.sendDraftUnlocked(id, actor));
     }
 
-    /**
-     * The draft id is the idempotency key and a mail's Message-ID is stored before the provider call,
-     * so retrying a failed send repeats the same request instead of sending twice. A chat message
-     * goes out as written: no headers, HTML or signature.
-     */
+    /** Review and delivery use the same signed bodies. */
+    outgoingBody(draft: Message) {
+        if (this.kindOf(draft.mailbox) === "chat") return { text: draft.text, html: null };
+        const sender = this.sendingMailbox(draft.mailbox, draft.from);
+        return {
+            text: sender.signatureText ? `${draft.text}\n\n${sender.signatureText}` : draft.text,
+            html: (draft.html ?? textToHtml(draft.text)) + (sender.signatureHtml ? `\n${sender.signatureHtml}` : ""),
+        };
+    }
+
+    /** The draft id is the idempotency key. Persist Message-ID before calling the provider. */
     private async sendDraftUnlocked(id: string, actor: Actor): Promise<Message> {
         const draft = await this.requireDraft(id, actor);
+        this.sendFailures.delete(id);
         const provider = this.provider(draft.provider);
         const chat = provider.kind === "chat";
         const sender = this.sendingMailbox(draft.mailbox, draft.from);
@@ -800,21 +823,25 @@ export class Mail {
             contentType: a.content_type,
             content: await this.attachmentBody(draft, a),
         })));
-        const { providerId } = await provider.send(
-            {
-                from: draft.from,
-                to: draft.to,
-                cc: draft.cc,
-                bcc: draft.bcc,
-                replyTo: draft.reply_to,
-                subject: draft.subject,
-                text: !chat && sender.signatureText ? `${draft.text}\n\n${sender.signatureText}` : draft.text,
-                html: chat ? null : (draft.html ?? textToHtml(draft.text)) + (sender.signatureHtml ? `\n${sender.signatureHtml}` : ""),
-                headers,
-                attachments,
-            },
-            draft.id,
-        );
+        const outgoing = {
+            from: draft.from,
+            to: draft.to,
+            cc: draft.cc,
+            bcc: draft.bcc,
+            replyTo: draft.reply_to,
+            subject: draft.subject,
+            ...this.outgoingBody(draft),
+            headers,
+            attachments,
+        };
+        let providerId: string;
+        try {
+            ({ providerId } = await provider.send(outgoing, draft.id));
+        } catch (err) {
+            this.sendFailures.set(id, err instanceof ProviderError ? err.reason : "The provider did not confirm delivery.");
+            if (actor.kind !== "ui") throw err;
+            return draft;
+        }
 
         draft.status = "sent";
         draft.pending = null;
