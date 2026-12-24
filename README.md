@@ -6,7 +6,7 @@ Inboxer has no business rules. It does not decide what to answer or when. Each c
 
 - **One process, one SQLite file.** Persistence uses [DeepBase](https://github.com/clasen/DeepBase) on the runtime's built-in `node:sqlite`, so there is nothing to compile and no external database.
 - **Webhooks plus a backup sync.** Inbound mail and delivery events arrive by webhook. A periodic sync picks up anything a webhook missed.
-- **Threads that hold together.** Messages join threads by `In-Reply-To` / `References`, then by subject and participants, so replies stay grouped even when a client drops headers.
+- **Threads that hold together.** Messages join threads by `In-Reply-To` / `References`, then by subject and participants, so replies stay grouped even when a client drops headers. A reply written to another mailbox starts its own thread there.
 - **Drafts with a human in the loop.** Agents write drafts with a note for the reviewer. You edit and send them from the UI. Concurrent edits are detected, never silently overwritten.
 - **No passwords.** The UI uses one-time login links that an agent requests through MCP. Every link signs in one browser.
 - **Runs on Node.js and Bun.** It works standalone or as a [roster-server](https://github.com/clasen/RosterServer) site.
@@ -187,7 +187,7 @@ Resend handles sending and receiving. Inboxer talks to it in three ways:
 | --- | --- |
 | Resend → Inboxer | A webhook to `<publicUrl>/webhooks/resend` for every received email and delivery event, signed with Svix |
 | Inboxer → Resend | The REST API with your API key: fetch received emails and their attachments, send, read delivery status |
-| Backup | Every `syncIntervalMin` minutes Inboxer lists recent received and sent emails, in case a webhook was lost |
+| Backup | Every `syncIntervalMin` minutes Inboxer lists recent received and sent emails, in case a webhook was lost. One it cannot read is tried again on the next runs |
 
 #### Setting up Resend and your domain
 
@@ -304,7 +304,7 @@ Ask the client to call `list_mailboxes` to check the connection, and that the ad
 | `mark(ids, read?, archived?)` | Read and archived flags, same id rules |
 | `create_draft(reply_to_id \| mailbox+to+subject, text, html?, note?, reply_all?, cc?, bcc?)` | A draft for review; `note` is shown highlighted to the reviewer |
 | `update_draft(id, version, ..., force?)` | Requires the current `version`; refuses a draft a human edited unless `force: true` |
-| `list_drafts(mailbox?)` · `discard_draft(id)` · `send_draft(id)` | Draft lifecycle; `send_draft` sends the last saved version |
+| `list_drafts(mailbox?)` · `discard_draft(id)` · `send_draft(id)` | Draft lifecycle; `send_draft` sends the last saved version; it refuses a draft a human is sending or discarding |
 | `send(mailbox, to, subject, text, ...)` · `reply(message_id, text, reply_all?)` | Direct sending, for consumers whose rules allow it |
 | `get_attachment(message_id, attachment_id)` | The attachment itself: images as image content the model can see, text as text, anything else (PDF, documents) as an embedded resource. Up to `mcp.maxAttachmentMb` |
 | `create_login_link(label?, thread_id?)` · `list_sessions` · `revoke_session(id)` | Access to the UI; with `thread_id` the link lands on that thread |

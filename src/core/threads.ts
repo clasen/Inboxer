@@ -23,7 +23,8 @@ export interface ThreadLookup {
 }
 
 /**
- * 1. In-Reply-To / References against a stored Message-ID.
+ * A thread belongs to one mailbox, so a mailbox token never reaches another mailbox's messages through it.
+ * 1. In-Reply-To / References against a stored Message-ID whose thread is in the same mailbox.
  * 2. Same normalized subject and a shared external participant, within the window.
  * 3. A new thread.
  */
@@ -37,7 +38,8 @@ export async function resolveThreadId(
         if (!ref) continue;
         const id = await store.lookupMessageId(ref);
         const message = id ? await store.getMessage(id) : null;
-        if (message) return message.thread_id;
+        const thread = message ? await store.getThread(message.thread_id) : null;
+        if (thread?.mailbox === lookup.mailbox) return thread.id;
     }
 
     const subject = normalizeSubject(lookup.subject);
@@ -110,4 +112,33 @@ export async function refreshThread(store: Store, threadId: string, newMessageId
 
     await store.putThread(thread);
     return thread;
+}
+
+/**
+ * Adds a just stored message to a chat's summary without rereading the conversation, which would make importing
+ * a long history quadratic. False when only a full refresh gives the right summary: the thread is new, has a
+ * draft, or an older message brings another display name.
+ */
+export async function appendToChat(store: Store, threadId: string, message: Message): Promise<boolean> {
+    const thread = await store.getThread(threadId);
+    if (!thread || thread.has_draft) return false;
+
+    const at = messageTime(message);
+    const newest = at >= thread.last_at;
+    const name = message.direction === "in" ? nameOf(message.from) : null;
+    const sender = bareAddress(message.from);
+    if (name && thread.names[sender] !== name) {
+        if (!newest && thread.names[sender]) return false;
+        thread.names[sender] = name;
+    }
+    if (newest) {
+        thread.last_at = at;
+        thread.last_direction = message.direction;
+    }
+    if (message.direction === "in" && !message.read) thread.unread += 1;
+    thread.participants = [...new Set([...thread.participants, ...participantsOf(message)])];
+    thread.archived = false;
+    thread.message_ids.push(message.id);
+    await store.putThread(thread);
+    return true;
 }

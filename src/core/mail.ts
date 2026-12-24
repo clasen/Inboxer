@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { tokenize } from "deepbase/plugins/search";
-import { ProviderError, type DeliveryStatus, type MailProvider, type ProviderEvent, type ProviderKind, type ProviderMessage } from "../provider/types.ts";
+import { ProviderError, type DeliveryStatus, type MailProvider, type OutboundAttachment, type ProviderEvent, type ProviderKind, type ProviderMessage } from "../provider/types.ts";
 import { reaches } from "../config.ts";
 import { NotFoundError, nid, type Store } from "../store.ts";
 import { CATCHALL, type Actor, type Contact, type Context, type AttachmentMeta, type InboxerConfig, type MailboxConfig, type Message, type MetaValue, type PendingAction, type Scope, type Thread } from "../types.ts";
@@ -8,7 +8,7 @@ import { AttachmentFiles } from "./attachments.ts";
 import { bareAddress, domainOf, formatAddress, phoneAddress } from "./address.ts";
 import { mergeContext, metaMatches, type ContextPatch } from "./context.ts";
 import { htmlToText, replySubject, textToHtml } from "./text.ts";
-import { chatThreadId, messageTime, participantsOf, refreshThread, resolveThreadId, threadMessages } from "./threads.ts";
+import { appendToChat, chatThreadId, messageTime, participantsOf, refreshThread, resolveThreadId, threadMessages } from "./threads.ts";
 
 const STATUS_RANK: Record<DeliveryStatus, number> = { sent: 1, delivered: 2, read: 3, bounced: 4, failed: 4 };
 
@@ -34,6 +34,14 @@ function chatRecipient(to: string[]): string[] {
     const phone = phoneAddress(to[0]!);
     if (!phone) throw new InvalidRequestError(`"${to[0]}" is not a phone number`);
     return [phone];
+}
+
+/** An ISO 8601 bound as stored times are written, in UTC; one without an offset is already in UTC. */
+function instant(value: string, field: string): string {
+    const zoned = /\d[T ]\d\d:/.test(value) && !/(?:Z|[+-]\d\d:?\d\d)$/i.test(value) ? `${value}Z` : value;
+    const at = new Date(zoned);
+    if (Number.isNaN(at.getTime())) throw new InvalidRequestError(`${field} "${value}" is not an ISO 8601 timestamp`);
+    return at.toISOString();
 }
 
 /** Attachments can change independently of the version used for text edits. */
@@ -117,6 +125,8 @@ export class Mail {
     private readonly domains: Set<string>;
     readonly sendFailures = new Map<string, string>();
     private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+    /** Deliveries in flight by draft id. Their drafts cannot change until the provider answers. */
+    private readonly deliveries = new Map<string, { provider: string; settled: Promise<unknown> }>();
     private readonly files: AttachmentFiles;
     /** Fires "change" after every write, so open pages can refresh. */
     readonly changes = new EventTarget();
@@ -257,7 +267,9 @@ export class Mail {
             if (given?.status) await this.applyStatus(provider.name, providerId, given.status, null);
             return known;
         }
-        const id = await this.storeMessage(provider, given ?? await provider.getMessage(providerId));
+        const received = given ?? await provider.getMessage(providerId);
+        if (received.direction === "out") await this.deliveriesSettled(provider.name);
+        const id = await this.storeMessage(provider, received);
         const message = await this.store.requireMessage(id);
         for (const meta of message.attachments) {
             await this.attachmentBody(message, meta).catch(err =>
@@ -327,7 +339,7 @@ export class Mail {
             await this.store.putMessage(message);
             await this.store.indexProviderId(provider.name, inbound.providerId, message.id);
             if (message.message_id) await this.store.indexMessageId(message.message_id, message.id);
-            await refreshThread(this.store, threadId, message.id);
+            if (!line || !await appendToChat(this.store, threadId, message)) await refreshThread(this.store, threadId, message.id);
             return message.id;
         });
     }
@@ -341,7 +353,8 @@ export class Mail {
     }
 
     /** Status updates never move backwards: a late `sent` does not overwrite `delivered`. */
-    applyStatus(provider: string, providerId: string, status: DeliveryStatus, messageId: string | null): Promise<void> {
+    async applyStatus(provider: string, providerId: string, status: DeliveryStatus, messageId: string | null): Promise<void> {
+        if (!await this.store.lookupProviderId(provider, providerId)) await this.deliveriesSettled(provider);
         return this.write(async () => {
             const id = await this.store.lookupProviderId(provider, providerId);
             if (!id) return;
@@ -371,13 +384,14 @@ export class Mail {
 
     async listThreads(input: ListThreadsInput, scope: Scope): Promise<Thread[]> {
         const status = input.status ?? "unanswered";
+        const since = input.since && instant(input.since, "since");
         const byMeta = await this.metaFilter(input.meta);
         const threads = (await this.store.allThreads()).filter(t => {
             if (!reaches(scope, t.mailbox)) return false;
             if (byMeta && !byMeta(t.id, t.participants)) return false;
             if (input.mailbox && t.mailbox !== input.mailbox && this.accountOf(t) !== input.mailbox) return false;
             if (input.label && !t.labels.includes(input.label)) return false;
-            if (input.since && t.last_at < input.since) return false;
+            if (since && t.last_at < since) return false;
             if (status === "archived") return t.archived;
             if (t.archived) return false;
             return status === "all" || (t.last_direction === "in" && !t.has_draft);
@@ -395,7 +409,7 @@ export class Mail {
         if (!tokenize(query).length) return [];
         const ids = [...new Set((await this.matchingMessages({ query }, scope)).map(m => m.thread_id))];
         const threads = await Promise.all(ids.map(id => this.store.requireThread(id)));
-        return threads.filter(t => !mailbox || t.mailbox === mailbox || this.accountOf(t) === mailbox).slice(0, limit);
+        return threads.filter(t => reaches(scope, t.mailbox)).filter(t => !mailbox || t.mailbox === mailbox || this.accountOf(t) === mailbox).slice(0, limit);
     }
 
     /** Best match first when the query has terms, newest first otherwise. */
@@ -405,6 +419,8 @@ export class Mail {
         const byMeta = await this.metaFilter(input.meta);
         if (!ranked && !labels.length && !byMeta) throw new InvalidRequestError("pass a query with searchable terms, labels, meta, or a combination");
         const from = input.from?.toLowerCase();
+        const since = input.since && instant(input.since, "since");
+        const until = input.until && instant(input.until, "until");
         const candidates = ranked || labels.length ? await this.store.searchMessages(input.query ?? "", labels) : await this.store.allMessages();
         const hits = candidates.filter(m => {
             if (m.status === "discarded" || !reaches(scope, m.mailbox)) return false;
@@ -412,8 +428,8 @@ export class Mail {
             if (input.mailbox && m.mailbox !== input.mailbox) return false;
             if (from && !bareAddress(m.from).includes(from)) return false;
             const at = messageTime(m);
-            if (input.since && at < input.since) return false;
-            return !(input.until && at > input.until);
+            if (since && at < since) return false;
+            return !(until && at > until);
         });
         if (!ranked) hits.sort((a, b) => messageTime(b).localeCompare(messageTime(a)));
         return hits;
@@ -421,7 +437,9 @@ export class Mail {
 
     async getThread(threadId: string, scope: Scope): Promise<{ thread: Thread; context: Context | null; contacts: Contact[]; messages: MessageView[] }> {
         const thread = await this.requireThread(threadId, scope);
-        return { thread, ...(await this.contextOf(thread)), messages: (await threadMessages(this.store, thread)).map(toView) };
+        // A reply sent from another mailbox shares the thread, and its scope still applies.
+        const messages = (await threadMessages(this.store, thread)).filter(m => reaches(scope, m.mailbox));
+        return { thread, ...(await this.contextOf(thread)), messages: messages.map(toView) };
     }
 
     /** The thread's own context and the contacts of its external participants that have one. */
@@ -628,6 +646,7 @@ export class Mail {
     private async requireDraft(id: string, actor: Actor): Promise<Message> {
         const draft = await this.requireMessage(id, actor.scope);
         if (draft.status !== "draft") throw new InvalidRequestError(`Message ${id} is not a pending draft (status: ${draft.status})`);
+        if (this.isSending(id)) throw new InvalidRequestError(`Draft ${id} is being sent`);
         this.assertCanWrite(draft.mailbox, actor);
         return draft;
     }
@@ -763,6 +782,13 @@ export class Mail {
         this.timers.clear();
     }
 
+    /** Stops the undo timers and waits for deliveries under way, so what they sent is recorded. */
+    async close(): Promise<void> {
+        this.stopPending();
+        await this.store.serialize(async () => {}); // a write still queued may start one
+        await this.deliveriesSettled();
+    }
+
     private arm(draft: Message): void {
         clearTimeout(this.timers.get(draft.id));
         const delay = Math.max(0, Date.parse(draft.pending!.at) - Date.now());
@@ -772,22 +798,41 @@ export class Mail {
     }
 
     /** A failed delivery remains editable and can be retried with the same idempotency key. */
-    private runPending(id: string): Promise<void> {
+    private async runPending(id: string): Promise<void> {
         this.timers.delete(id);
-        return this.write(async () => {
+        const started = await this.write(async () => {
             const draft = await this.store.getMessage(id);
-            if (!draft || draft.status !== "draft" || !draft.pending) return;
+            if (!draft || draft.status !== "draft" || !draft.pending) return null;
             const { action, by } = draft.pending;
             const actor: Actor = { kind: "ui", name: by, scope: null };
             draft.pending = null;
             await this.store.putMessage(draft);
-            if (action === "discard") return this.discardDraftUnlocked(id, actor);
-            await this.sendDraftUnlocked(id, actor);
+            if (action === "send") return this.startDelivery(id, actor);
+            await this.discardDraftUnlocked(id, actor);
+            return null;
         });
+        await started?.delivery;
     }
 
-    sendDraft(id: string, actor: Actor): Promise<Message> {
-        return this.write(() => this.sendDraftUnlocked(id, actor));
+    async sendDraft(id: string, actor: Actor): Promise<Message> {
+        const { delivery } = await this.write(async () => {
+            const { pending } = await this.requireDraft(id, actor);
+            if (pending) throw new InvalidRequestError(`Draft ${id} is about to ${pending.action}; undo it first`);
+            return this.startDelivery(id, actor);
+        });
+        return delivery;
+    }
+
+    isSending(id: string): boolean {
+        return this.deliveries.has(id);
+    }
+
+    /**
+     * Resolves when the deliveries now in flight, `provider`'s or all of them, have ended. A provider can report
+     * a message before `send` returns its id; until that id is stored, the message looks like someone else's.
+     */
+    async deliveriesSettled(provider?: string): Promise<void> {
+        await Promise.all([...this.deliveries.values()].filter(d => !provider || d.provider === provider).map(d => d.settled));
     }
 
     /** Review and delivery use the same signed bodies. */
@@ -800,69 +845,88 @@ export class Mail {
         };
     }
 
-    /** The draft id is the idempotency key. Persist Message-ID before calling the provider. */
-    private async sendDraftUnlocked(id: string, actor: Actor): Promise<Message> {
+    /**
+     * Claims a draft and starts its delivery, which goes on after the write queue moves to the next write, so a
+     * slow provider holds back nothing else. Message-ID is persisted before calling the provider.
+     */
+    private async startDelivery(id: string, actor: Actor): Promise<{ delivery: Promise<Message> }> {
         const draft = await this.requireDraft(id, actor);
         this.sendFailures.delete(id);
-        const provider = this.provider(draft.provider);
-        const chat = provider.kind === "chat";
         const sender = this.sendingMailbox(draft.mailbox, draft.from);
+        if (this.provider(draft.provider).kind === "mail" && !draft.message_id) {
+            draft.message_id = `<${randomUUID()}@${domainOf(sender.address)}>`;
+            await this.store.putMessage(draft);
+        }
+        const delivery = this.deliver(draft, actor).finally(() => this.deliveries.delete(id));
+        this.deliveries.set(id, { provider: draft.provider, settled: delivery.catch(() => {}) });
+        return { delivery };
+    }
+
+    /** The draft id is the idempotency key. */
+    private async deliver(draft: Message, actor: Actor): Promise<Message> {
+        const provider = this.provider(draft.provider);
         const headers: Record<string, string> = {};
-        if (!chat) {
-            if (!draft.message_id) {
-                draft.message_id = `<${randomUUID()}@${domainOf(sender.address)}>`;
-                await this.store.putMessage(draft);
-            }
-            headers["Message-ID"] = draft.message_id;
+        if (provider.kind === "mail") {
+            headers["Message-ID"] = draft.message_id!;
             if (draft.in_reply_to) headers["In-Reply-To"] = draft.in_reply_to;
             if (draft.references.length) headers["References"] = draft.references.join(" ");
         }
 
-        const attachments = await Promise.all(draft.attachments.map(async a => ({
-            filename: a.filename,
-            contentType: a.content_type,
-            content: await this.attachmentBody(draft, a),
-        })));
-        const outgoing = {
-            from: draft.from,
-            to: draft.to,
-            cc: draft.cc,
-            bcc: draft.bcc,
-            replyTo: draft.reply_to,
-            subject: draft.subject,
-            ...this.outgoingBody(draft),
-            headers,
-            attachments,
-        };
         let providerId: string;
         try {
-            ({ providerId } = await provider.send(outgoing, draft.id));
+            ({ providerId } = await provider.send({
+                from: draft.from,
+                to: draft.to,
+                cc: draft.cc,
+                bcc: draft.bcc,
+                replyTo: draft.reply_to,
+                subject: draft.subject,
+                ...this.outgoingBody(draft),
+                headers,
+                attachments: await Promise.all(draft.attachments.map(a => this.outgoingAttachment(draft, a))),
+            }, draft.id));
         } catch (err) {
-            this.sendFailures.set(id, err instanceof ProviderError ? err.reason : "The provider did not confirm delivery.");
+            await this.write(async () => {
+                this.sendFailures.set(draft.id, err instanceof ProviderError ? err.reason : "The provider did not confirm delivery.");
+            });
             if (actor.kind !== "ui") throw err;
             return draft;
         }
+        return this.write(() => this.recordSent(draft.id, providerId, headers, actor));
+    }
 
-        draft.status = "sent";
-        draft.pending = null;
-        draft.provider_id = providerId;
-        draft.sent_at = new Date().toISOString();
-        draft.headers = headers;
-        await this.store.putMessage(draft);
-        await this.store.indexProviderId(provider.name, providerId, draft.id);
-        if (draft.message_id) await this.store.indexMessageId(draft.message_id, draft.id);
-        await this.store.setDraft(draft.id, false);
-        await refreshThread(this.store, draft.thread_id);
-        await this.store.audit("send", actor, draft.id, { provider_id: providerId });
-        return draft;
+    private async outgoingAttachment(draft: Message, meta: AttachmentMeta): Promise<OutboundAttachment> {
+        try {
+            return { filename: meta.filename, contentType: meta.content_type, content: await this.attachmentBody(draft, meta) };
+        } catch (err) {
+            console.error(`inboxer: attachment ${meta.id} of draft ${draft.id} not read`, err);
+            throw new ProviderError(`The attachment "${meta.filename}" could not be read. Remove it and attach it again.`);
+        }
+    }
+
+    /** Reads the message again: labels and flags may have changed while the provider answered. */
+    private async recordSent(id: string, providerId: string, headers: Record<string, string>, actor: Actor): Promise<Message> {
+        const sent = await this.store.requireMessage(id);
+        sent.status = "sent";
+        sent.provider_id = providerId;
+        sent.sent_at = new Date().toISOString();
+        sent.headers = headers;
+        await this.store.putMessage(sent);
+        await this.store.indexProviderId(sent.provider, providerId, id);
+        if (sent.message_id) await this.store.indexMessageId(sent.message_id, id);
+        await this.store.setDraft(id, false);
+        await refreshThread(this.store, sent.thread_id);
+        await this.store.audit("send", actor, id, { provider_id: providerId });
+        return sent;
     }
 
     /** Direct send. If the provider fails, the message stays as a pending draft. */
-    send(input: CreateDraftInput, actor: Actor): Promise<Message> {
-        return this.write(async () => {
+    async send(input: CreateDraftInput, actor: Actor): Promise<Message> {
+        const { delivery } = await this.write(async () => {
             const draft = await this.createDraftUnlocked(input, actor);
-            return this.sendDraftUnlocked(draft.id, actor);
+            return this.startDelivery(draft.id, actor);
         });
+        return delivery;
     }
 
     reply(messageId: string, text: string, replyAll: boolean, actor: Actor): Promise<Message> {

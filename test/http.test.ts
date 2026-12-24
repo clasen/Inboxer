@@ -514,6 +514,30 @@ describe("http", () => {
         assert.deepEqual(h.provider.sent.map(m => m.idempotencyKey), [draft.id]);
     });
 
+    test("pages load while the provider answers, and the draft shows as being sent without actions", async () => {
+        const cookie = await signIn(h);
+        const client = await mcpClient(h);
+        const { data: draft } = await call(client, "create_draft", { mailbox: "support", to: ["ana@customer.test"], subject: "Slow", text: "Hello" });
+        const send = h.provider.send.bind(h.provider);
+        let answer!: () => void, called!: () => void;
+        const answered = new Promise<void>(resolve => { answer = resolve; });
+        const reached = new Promise<void>(resolve => { called = resolve; });
+        h.provider.send = async (message, key) => {
+            called();
+            await answered;
+            return send(message, key);
+        };
+        const sending = call(client, "send_draft", { id: draft.id });
+        await reached;
+        const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error("the page waited for the provider")), 1000).unref());
+        const card = await Promise.race([req(h, `/drafts/${draft.id}/card`, { cookie }).then(r => r.text()), timeout]).finally(() => answer());
+        assert.match(card, /Sending to <strong>ana@customer.test/);
+        assert.doesNotMatch(card, /<button/);
+        await sending;
+        assert.match(await (await req(h, `/drafts/${draft.id}/card`, { cookie })).text(), /class="msg mine"/);
+        await client.close();
+    });
+
     test("editing a draft in the UI detects agent changes and never overwrites silently", async () => {
         const cookie = await signIn(h);
         const client = await mcpClient(h);

@@ -157,7 +157,7 @@ export function registerUi(app: Hono<UiEnv>, mail: Mail, access: Access, cfg: In
     }
 
     const card = (draft: Message, viewer: V.Clock, changed = false) =>
-        V.draftCard(draft, mail.uiCanWrite(draft.mailbox), viewer, mail.outgoingBody(draft), mail.sendFailures.get(draft.id), changed);
+        mail.isSending(draft.id) ? V.sendingCard(draft) : V.draftCard(draft, mail.uiCanWrite(draft.mailbox), viewer, mail.outgoingBody(draft), mail.sendFailures.get(draft.id), changed);
 
     /** The card for a draft in whatever state it is now; once sent, its message in the thread. */
     const draftView = async (c: Context<UiEnv>, id: string): Promise<V.View> => {
@@ -186,7 +186,7 @@ export function registerUi(app: Hono<UiEnv>, mail: Mail, access: Access, cfg: In
 
     app.get("/drafts/:id/edit", async c => {
         const draft = await mail.requireMessage(c.req.param("id"), c.get("session").scope);
-        if (draft.status !== "draft" || draft.pending) {
+        if (draft.status !== "draft" || draft.pending || mail.isSending(draft.id)) {
             c.header("HX-Refresh", "true");
             return c.body(null, 204);
         }

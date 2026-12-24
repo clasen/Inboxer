@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
-import { ConflictError, InvalidRequestError, Mail } from "../src/core/mail.ts";
+import { ConflictError, InvalidRequestError, Mail, reviewVersion } from "../src/core/mail.ts";
 import { assertConfig, mcpTokens } from "../src/config.ts";
+import { Sync } from "../src/core/sync.ts";
 import { NotFoundError, Store } from "../src/store.ts";
 import { CATCHALL } from "../src/types.ts";
 import { startCore, testConfig, type CoreHarness } from "./helpers.ts";
@@ -350,5 +353,150 @@ describe("mail core", () => {
         const sent = h.provider.sent[0]!.message.attachments;
         assert.deepEqual(sent.map(a => [a.filename, a.contentType, [...a.content]]), [["a.txt", "text/plain", [65]]]);
         await assert.rejects(h.mail.attach(draft.id, { filename: "c", contentType: "text/plain", body: new Uint8Array() }, human), InvalidRequestError);
+    });
+
+    test("a reply written to another mailbox starts a thread there, out of reach of the first mailbox's tokens", async () => {
+        const store = async (providerId: string, partial = {}) => {
+            h.provider.addInbound({ providerId, ...partial });
+            return h.store.requireMessage(await h.mail.ingest("fake", providerId));
+        };
+        const question = await store("s");
+        const moved = await store("f", { to: ["feedback@inboxer.test"], inReplyTo: question.message_id, text: "for feedback only" });
+        const followUp = await store("f2", { to: ["feedback@inboxer.test"], inReplyTo: moved.message_id, references: [question.message_id!, moved.message_id!] });
+
+        assert.notEqual(moved.thread_id, question.thread_id);
+        assert.equal(followUp.thread_id, moved.thread_id);
+        assert.deepEqual((await h.mail.listThreads({ status: "all" }, ["feedback"])).map(t => t.id), [moved.thread_id]);
+        assert.deepEqual((await h.mail.getThread(question.thread_id, ["support"])).messages.map(m => m.id), [question.id]);
+    });
+
+    test("a thread shared by two mailboxes shows a scoped actor only its own messages", async () => {
+        h.provider.addInbound({ providerId: "s" });
+        const question = await h.store.requireMessage(await h.mail.ingest("fake", "s"));
+        const answer = await h.mail.send({ replyToId: question.id, mailbox: "feedback", text: "internal roadmap" }, agent);
+        assert.equal(answer.thread_id, question.thread_id);
+
+        assert.deepEqual((await h.mail.getThread(question.thread_id, ["support"])).messages.map(m => m.id), [question.id]);
+        assert.equal((await h.mail.getThread(question.thread_id, null)).messages.length, 2);
+        assert.deepEqual(await h.mail.searchThreads("roadmap", undefined, ["feedback"], 10), []);
+    });
+
+    test("since and until compare instants, whatever offset they are written with", async () => {
+        h.provider.addInbound({ providerId: "a", at: "2026-12-24T12:00:00.000Z" });
+        await h.mail.ingest("fake", "a");
+        const found = async (range: { since?: string; until?: string }) => (await h.mail.search({ query: "trial", ...range }, null)).length;
+
+        assert.equal(await found({ since: "2026-12-24T10:00:00-03:00" }), 0);
+        assert.equal(await found({ since: "2026-12-24T14:00:00+03:00" }), 1);
+        assert.equal(await found({ until: "2026-12-24T10:00:00-03:00" }), 1);
+        assert.equal(await found({ until: "2026-12-24T14:00:00+03:00" }), 0);
+        assert.equal(await found({ since: "2026-12-24T12:00:00", until: "2026-12-24T12:00:00Z" }), 1, "no offset is UTC");
+        assert.equal(await found({ since: "2026-12-24" }), 1);
+        assert.equal((await h.mail.listThreads({ status: "all", since: "2026-12-24T10:00:00-03:00" }, null)).length, 0);
+        assert.equal((await h.mail.listThreads({ status: "all", since: "2026-12-24T14:00:00+03:00" }, null)).length, 1);
+        await assert.rejects(found({ since: "last monday" }), InvalidRequestError);
+    });
+
+    test("a draft in its undo window cannot be sent by an agent", async () => {
+        const draft = await h.mail.createDraft({ mailbox: "support", to: ["ana@customer.test"], subject: "Hi", text: "no" }, agent);
+        await h.mail.schedule(draft.id, "discard", human, "1");
+        await assert.rejects(h.mail.sendDraft(draft.id, agent), /about to discard/);
+        h.mail.stopPending();
+        assert.equal(h.provider.sent.length, 0);
+    });
+
+    test("a scheduled send whose attachment is gone tells the reviewer", async () => {
+        const draft = await h.mail.createDraft({ mailbox: "support", to: ["ana@customer.test"], subject: "Docs", text: "attached" }, human);
+        const attached = await h.mail.attach(draft.id, { filename: "a.txt", contentType: "text/plain", body: new Uint8Array([1]) }, human);
+        rmSync(join(h.mail.cfg.dataDir, "attachments"), { recursive: true });
+        await h.mail.schedule(draft.id, "send", human, reviewVersion(attached));
+        await new Promise(resolve => setTimeout(resolve, 120));
+
+        assert.match(h.mail.sendFailures.get(draft.id)!, /"a\.txt" could not be read/);
+        assert.equal(h.provider.sent.length, 0);
+        const kept = await h.store.requireMessage(draft.id);
+        assert.deepEqual([kept.status, kept.pending], ["draft", null]);
+    });
+
+    /** Makes the provider take each message at once but answer only when `answer` is called. */
+    const slowProvider = () => {
+        const send = h.provider.send.bind(h.provider);
+        let answer!: () => void, called!: () => void;
+        const answered = new Promise<void>(resolve => { answer = resolve; });
+        const reached = new Promise<void>(resolve => { called = resolve; });
+        h.provider.send = async (message, key) => {
+            const result = await send(message, key);
+            called();
+            await answered;
+            return result;
+        };
+        return { answer, reached };
+    };
+
+    test("while the provider answers, other writes go on and the draft being sent stays as it is", async () => {
+        const draft = await h.mail.createDraft({ mailbox: "support", to: ["ana@customer.test"], subject: "Hi", text: "one" }, agent);
+        const other = await h.mail.createDraft({ mailbox: "support", to: ["bob@other.test"], subject: "Hi", text: "two" }, agent);
+        const { answer, reached } = slowProvider();
+        const sending = h.mail.sendDraft(draft.id, agent);
+        await reached;
+
+        assert.equal((await h.mail.updateDraft(other.id, 1, { text: "three" }, agent)).text, "three");
+        await assert.rejects(h.mail.updateDraft(draft.id, 1, { text: "late" }, agent), /being sent/);
+        await assert.rejects(h.mail.discardDraft(draft.id, agent), /being sent/);
+        await assert.rejects(h.mail.sendDraft(draft.id, agent), /being sent/);
+        await h.mail.label([draft.id], ["kept"], [], agent);
+
+        answer();
+        const sent = await sending;
+        assert.deepEqual([sent.status, sent.text, sent.labels], ["sent", "one", ["kept"]]);
+        assert.equal(h.provider.sent.length, 1);
+        assert.equal(h.mail.isSending(draft.id), false);
+    });
+
+    test("closing waits for the provider's answer and records what was sent", async () => {
+        const draft = await h.mail.createDraft({ mailbox: "support", to: ["ana@customer.test"], subject: "Hi", text: "one" }, agent);
+        const { answer, reached } = slowProvider();
+        const sending = h.mail.sendDraft(draft.id, agent);
+        await reached;
+        setTimeout(answer, 20);
+        await h.mail.close();
+        assert.equal((await h.store.requireMessage(draft.id)).status, "sent");
+        await sending;
+    });
+
+    test("a status that arrives before the provider's answer is not lost", async () => {
+        const { answer, reached } = slowProvider();
+        const sending = h.mail.send({ mailbox: "support", to: ["ana@customer.test"], subject: "Hi", text: "one" }, agent);
+        await reached;
+        const status = h.mail.applyStatus("fake", "out-1", "delivered", null);
+        answer();
+        const sent = await sending;
+        await status;
+        assert.equal((await h.store.requireMessage(sent.id)).status, "delivered");
+    });
+
+    test("a message that cannot be read does not hold back the sync, and is tried again", async () => {
+        const at = (secondsAgo: number) => new Date(Date.now() - secondsAgo * 1000).toISOString();
+        for (const [providerId, secondsAgo] of [["new", 0], ["bad", 1], ["old", 2]] as const) h.provider.addInbound({ providerId, at: at(secondsAgo) });
+        const getMessage = h.provider.getMessage.bind(h.provider);
+        let broken = true;
+        h.provider.getMessage = async id => {
+            if (id === "bad" && broken) throw new Error("unreadable");
+            return getMessage(id);
+        };
+        const stored = async () => (await h.store.allMessages()).map(m => m.provider_id).sort();
+
+        const sync = new Sync(h.mail, 10);
+        await assert.rejects(sync.run(), /could not sync 1 message.*bad/);
+        assert.deepEqual(await stored(), ["new", "old"]);
+        assert.ok(await h.store.getSyncCursor("fake"));
+
+        // Later runs no longer list it.
+        h.provider.listMessages = async function* () {};
+        await assert.rejects(sync.run(), /bad/);
+        broken = false;
+        await sync.run();
+        assert.deepEqual(await stored(), ["bad", "new", "old"]);
+        assert.deepEqual(await h.store.getSyncFailed("fake"), []);
     });
 });

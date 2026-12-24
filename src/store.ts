@@ -202,6 +202,15 @@ export class Store {
     setSyncCursor(provider: string, at: string): Promise<unknown> {
         return this.db.set("sync_cursor", provider, at);
     }
+
+    /** Provider ids of messages the last sync could not store. */
+    async getSyncFailed(provider: string): Promise<string[]> {
+        return (await this.db.get("sync_failed", provider)) ?? [];
+    }
+
+    setSyncFailed(provider: string, providerIds: string[]): Promise<unknown> {
+        return this.db.set("sync_failed", provider, providerIds);
+    }
 }
 
 export class NotFoundError extends Error {

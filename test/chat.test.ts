@@ -4,6 +4,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { InvalidRequestError, Mail } from "../src/core/mail.ts";
 import { Sync } from "../src/core/sync.ts";
+import { refreshThread } from "../src/core/threads.ts";
 import { LINE, startCore, startHarness, testConfig, TOKEN, webhook, type CoreHarness, type Harness } from "./helpers.ts";
 
 const agent = { kind: "agent", name: "bot", scope: null } as const;
@@ -131,6 +132,49 @@ describe("chat mailbox", () => {
         h.wa.inbound.set("older-chat", h.wa.chatMessage({ providerId: "older-chat", at: old }));
         await new Sync(h.mail, 10).run();
         assert.equal(await h.store.lookupProviderId("wa", "older-chat"), null, "later runs look back one interval");
+    });
+
+    test("a history imported in any order gives the summary its messages have", async () => {
+        const at = (minute: number) => new Date(Date.UTC(2026, 10, 1, 10, minute)).toISOString();
+        const history = [
+            { minute: 5, direction: "in" }, { minute: 9, direction: "out" }, { minute: 1, direction: "in" }, { minute: 12, direction: "in" },
+            { minute: 7, direction: "in", name: "Lu" }, { minute: 3, direction: "out" }, { minute: 14, direction: "out" }, { minute: 13, direction: "in", name: "Lucía P." },
+        ] as const;
+        let threadId = "";
+        for (const { minute, direction, ...rest } of history) {
+            const id = await receive(`m${minute}`, { direction, at: at(minute) }, `${"name" in rest ? rest.name : "Lucía"} <${LUCIA}>`);
+            threadId = (await h.store.requireMessage(id)).thread_id;
+            const summary = await h.store.requireThread(threadId);
+            const rebuilt = (await refreshThread(h.store, threadId))!;
+            assert.deepEqual({ ...summary, participants: summary.participants.sort() }, { ...rebuilt, participants: rebuilt.participants.sort() });
+        }
+        await h.mail.mark([threadId], { archived: true, read: true }, agent);
+        await receive("late", { at: at(20) });
+        const thread = await h.store.requireThread(threadId);
+        assert.deepEqual([thread.archived, thread.unread, thread.last_at, thread.message_ids.length], [false, 1, at(20), 9]);
+    });
+
+    test("storing a message does not reread the conversation", async () => {
+        for (let i = 0; i < 30; i++) await receive(`m${i}`);
+        let reads = 0;
+        const getMessage = h.store.getMessage.bind(h.store);
+        h.store.getMessage = id => { reads++; return getMessage(id); };
+        await receive("one-more");
+        assert.ok(reads < 5, `${reads} messages read`);
+    });
+
+    test("the provider's echo of a message still being sent does not store it twice", async () => {
+        const send = h.wa.send.bind(h.wa);
+        let echo: Promise<string> | undefined;
+        h.wa.send = async (message, key) => {
+            const result = await send(message, key);
+            echo = receive(result.providerId, { direction: "out", status: "sent" });
+            await new Promise(resolve => setTimeout(resolve, 30));
+            return result;
+        };
+        const sent = await h.mail.send({ mailbox: "line", to: [LUCIA], text: "Hola" }, agent);
+        assert.equal(await echo, sent.id);
+        assert.equal((await h.store.allMessages()).length, 1);
     });
 
     test("a chat provider must serve exactly one mailbox", () => {

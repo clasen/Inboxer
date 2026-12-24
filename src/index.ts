@@ -50,8 +50,8 @@ export function createInboxer(cfg: InboxerConfig, options: InboxerOptions = {}):
         ready,
         async close() {
             await ready.catch(() => {});
-            mail.stopPending();
             await sync.stop();
+            await mail.close();
             await store.close();
         },
     };

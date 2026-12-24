@@ -271,14 +271,15 @@ function withoutImagePlaceholders(m: MessageView): string {
     return text.replace(/\n{3,}/g, "\n\n").trim();
 }
 
-const unopened = (url: string, open: string, close: string) => url.endsWith(close) && url.split(close).length > url.split(open).length;
+// Received text is parsed on the server's only thread: the patterns below must not rescan it for every match.
 
-const LINKABLE = /https?:\/\/[^\s<>"]+|mailto:[^\s<>"?@]+@[\w-]+(?:\.[\w-]+)+(?:\?[^\s<>"]*)?|[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
+/** A bare address starts where its run of characters does, and a mailto: one has a bounded recipient. */
+const LINKABLE = /https?:\/\/[^\s<>"]+|mailto:[^\s<>"?@]{1,1000}@[\w-]+(?:\.[\w-]+)+(?:\?[^\s<>"]*)?|(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 const CLOSERS: Record<string, string> = { "(": ")", "[": "]", "<": ">" };
 const ENDS_IN_ENTITY = /&(?:#x[0-9a-f]+|#\d+|[a-z]+);$/i;
+/** Longer than any HTML entity. */
+const ENTITY_LENGTH = 40;
 const IMAGE_PATH = /\.(?:png|jpe?g|gif|webp|svg)$/i;
-/** Text right before an opening bracket, on its line or the one above: the label of what the bracket holds. */
-const LABEL = /\S[^\S\n]*\n?[^\S\n]*$/;
 /** An opening bracket before an address and the closing one after it, with the padding some senders put inside. */
 const OPENER = /([(\[<])[^\S\n]*\n?[^\S\n]*$/;
 const CLOSER = /^[^\S\n]*\n?[^\S\n]*([)\]>])/;
@@ -286,14 +287,70 @@ const CLOSER = /^[^\S\n]*\n?[^\S\n]*([)\]>])/;
 /** A link's label when its address follows a colon on the same line: the clause that ends at that colon. */
 /** A line break before an indented line: the sender's converter broke the line where a link's address went. */
 const CONTINUES = /^\n(?=[^\S\n]+\S)/;
-const ANCHOR = /<a\b[^>]*>([\s\S]*?)<\/a>/gi;
 
-/** What the links of an HTML part read, longest first, each as a pattern for the end of the text before an address. */
-function linkLabels(html: string): RegExp[] {
-    const labels = new Set([...html.matchAll(ANCHOR)].map(anchor => htmlToText(anchor[1]!).replace(/\s+/g, " ")).filter(Boolean));
-    return [...labels]
-        .sort((a, b) => b.length - a.length)
-        .map(label => new RegExp(`(?<![\\p{L}\\p{N}])${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/ /g, "\\s+")}$`, "u"));
+/** `url` without the punctuation of the sentence around it, or a closing bracket it does not open. */
+function withoutTrailing(url: string): string {
+    const surplus: Record<string, number> = { ")": url.split(")").length - url.split("(").length, "]": url.split("]").length - url.split("[").length };
+    let end = url.length;
+    while (end > 0) {
+        const char = url[end - 1]!;
+        if (surplus[char]! > 0) surplus[char]! -= 1;
+        else if (!".,;:!?'*".includes(char) || ENDS_IN_ENTITY.test(url.slice(Math.max(0, end - ENTITY_LENGTH), end))) break;
+        end -= 1;
+    }
+    return url.slice(0, end);
+}
+
+/** Whether there is text right before `end`, on its line or the one above: the label of what a bracket there holds. */
+function hasLabel(text: string, end: number): boolean {
+    let breaks = 0;
+    for (let i = end - 1; i >= 0; i--) {
+        if (/\S/.test(text[i]!)) return true;
+        if (text[i] === "\n" && ++breaks > 1) return false;
+    }
+    return false;
+}
+
+/** The inner HTML of every `<a>` element. */
+function anchors(html: string): string[] {
+    const inner: string[] = [];
+    const opening = /<a\b/gi;
+    const closing = /<\/a>/gi;
+    while (opening.test(html)) {
+        const start = html.indexOf(">", opening.lastIndex) + 1;
+        closing.lastIndex = start;
+        const end = start && closing.exec(html)?.index;
+        if (!end) break;
+        inner.push(html.slice(start, end));
+        opening.lastIndex = closing.lastIndex;
+    }
+    return inner;
+}
+
+/** What the links of an HTML part read, and the distinct lengths of those labels, longest first. */
+interface LinkLabels {
+    texts: Set<string>;
+    lengths: number[];
+}
+
+const NO_LABELS: LinkLabels = { texts: new Set(), lengths: [] };
+
+function linkLabels(html: string): LinkLabels {
+    const texts = new Set(anchors(html).map(inner => htmlToText(inner).replace(/\s+/g, " ")).filter(Boolean));
+    return { texts, lengths: [...new Set([...texts].map(label => label.length))].sort((a, b) => b - a) };
+}
+
+/** The longest label that ends `text`, as a match in it. */
+function labelAtEnd(text: string, { texts, lengths }: LinkLabels): RegExpExecArray | null {
+    const spaced = text.replace(/\s+/g, " ");
+    for (const length of lengths) {
+        const label = spaced.slice(-length);
+        if (label.length < length || !texts.has(label)) continue;
+        const pattern = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/ /g, "\\s+");
+        const match = new RegExp(`(?<![\\p{L}\\p{N}])${pattern}$`, "u").exec(text);
+        if (match) return match;
+    }
+    return null;
 }
 
 /** A link to New mail with the recipient, subject and body its mailto: address carries; reads `shown`, or the recipient. */
@@ -315,7 +372,7 @@ function mailLink(url: string, shown?: string): View {
  * in brackets or after a colon, it is the link and the address goes unseen, as in the HTML. A draft keeps its
  * addresses whole, since the reviewer approves them.
  */
-function linked(text: string, compact = false, labels: RegExp[] = []): View {
+function linked(text: string, compact = false, labels: LinkLabels = NO_LABELS): View {
     const parts: View[] = [];
     let last = 0;
     for (const match of text.matchAll(LINKABLE)) {
@@ -324,7 +381,7 @@ function linked(text: string, compact = false, labels: RegExp[] = []): View {
         const mailto = address.startsWith("mailto:");
         const web = !mailto && address.includes("://");
         const uri = web || mailto;
-        while (uri && ((/[.,;:!?'*]$/.test(address) && !ENDS_IN_ENTITY.test(address)) || unopened(address, "(", ")") || unopened(address, "[", "]"))) address = address.slice(0, -1);
+        if (uri) address = withoutTrailing(address);
         const end = match.index + address.length;
         const opening = OPENER.exec(text.slice(last, match.index));
         const closing = CLOSER.exec(text.slice(end));
@@ -336,13 +393,13 @@ function linked(text: string, compact = false, labels: RegExp[] = []): View {
             last = close + 1;
             continue;
         }
-        const labelled = enclosed && LABEL.test(text.slice(0, bracket));
+        const labelled = enclosed && hasLabel(text, bracket);
         const url = uri ? decodeEntities(address) : `mailto:${address}`;
         const before = text.slice(last, enclosed ? bracket + 1 : match.index);
         const lead = text.slice(last, bracket);
-        const stem = enclosed ? lead.trimEnd() : lead.replace(/\s*:\s*$/, "");
-        let named: RegExpExecArray | null = null;
-        if (compact && uri && (enclosed || stem !== lead)) for (const label of labels) if ((named = label.exec(stem))) break;
+        const trimmed = lead.trimEnd();
+        const stem = enclosed ? trimmed : trimmed.endsWith(":") ? trimmed.slice(0, -1).trimEnd() : lead;
+        const named = compact && uri && (enclosed || stem !== lead) ? labelAtEnd(stem, labels) : null;
         const open = h`<a href="${url}" target="_blank" rel="noopener noreferrer"`;
         const label = named?.[0].replace(/\s+/g, " ");
         if (named) parts.push(h`${stem.slice(0, named.index)}${web ? h`${open}>${label!}</a>` : mailLink(url, label)}`);
@@ -396,7 +453,7 @@ export function messageBubble(m: MessageView, showSender: boolean, html: string 
     return h`<article class="msg ${mine ? "mine" : "theirs"}" id="m-${m.id}">
   ${when(showSender && !mine, () => h`<div class="msg-from">${displayName(m.from)}</div>`)}
   ${extra ? recipients(m) : ""}
-  <pre class="body">${linked(mine ? withoutImagePlaceholders(m) : unwrapped(withoutImagePlaceholders(m)), true, html ? linkLabels(html) : [])}</pre>
+  <pre class="body">${linked(mine ? withoutImagePlaceholders(m) : unwrapped(withoutImagePlaceholders(m)), true, html ? linkLabels(html) : NO_LABELS)}</pre>
   ${attachments(m)}
   <span class="msg-time">${formatTime(m.date, clock)}${mine ? ` · ${m.status}` : ""}</span>
 </article>`;
@@ -426,6 +483,20 @@ function draftCopies(d: Message): View {
     return h`${when(d.cc.length, () => h`<span>${S.cc}: ${d.cc.join(", ")}</span>`)}${when(d.bcc.length, () => h`<span>${S.bcc}: ${d.bcc.join(", ")}</span>`)}`;
 }
 
+function sendExcerpt(d: Message): View {
+    return h`<div class="meta">${draftCopies(d)}</div>
+    ${when(d.subject, () => h`<div class="subject">${d.subject}</div>`)}
+    <pre class="body">${d.text}</pre>`;
+}
+
+/** A draft the provider has not answered for yet; reloads itself until it does. */
+export function sendingCard(d: Message): View {
+    return h`<article class="card pending" id="draft-${d.id}" hx-get="/drafts/${d.id}/card" hx-trigger="load delay:1s" hx-swap="outerHTML">
+  <div class="pending-row"><span>${S.sending} <strong>${d.to.join(", ")}</strong></span></div>
+  ${sendExcerpt(d)}
+</article>`;
+}
+
 /** A send or discard in its undo window; reloads itself when the window closes. */
 function pendingCard(d: Message): View {
     const left = Math.max(0, Date.parse(d.pending!.at) - Date.now());
@@ -434,9 +505,7 @@ function pendingCard(d: Message): View {
     <span>${d.pending!.action === "send" ? h`${S.sending} <strong>${d.to.join(", ")}</strong>` : S.discarding}</span>
     <button hx-post="/drafts/${d.id}/undo" hx-target="#draft-${d.id}" hx-swap="outerHTML">${S.undo}</button>
   </div>
-  ${when(d.pending!.action === "send", () => h`<div class="meta">${draftCopies(d)}</div>
-    ${when(d.subject, () => h`<div class="subject">${d.subject}</div>`)}
-    <pre class="body">${d.text}</pre>`)}
+  ${when(d.pending!.action === "send", () => sendExcerpt(d))}
   <i class="countdown" style="animation-duration: ${left}ms"></i>
 </article>`;
 }

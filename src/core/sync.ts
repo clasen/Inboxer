@@ -1,9 +1,10 @@
-import type { MailProvider } from "../provider/types.ts";
+import type { MailProvider, MessageEvent } from "../provider/types.ts";
 import type { Mail } from "./mail.ts";
 
 /**
  * Backup for missed webhooks. Each run looks back to one interval before the previous run started,
- * so consecutive windows overlap; ingest and status updates are idempotent.
+ * so consecutive windows overlap; ingest and status updates are idempotent. A message that cannot be
+ * read does not hold back the others: its id is kept and tried again on every run.
  */
 export class Sync {
     private readonly mail: Mail;
@@ -56,12 +57,20 @@ export class Sync {
             ? new Date(new Date(cursor).getTime() - this.intervalMs)
             : provider.kind === "chat" ? new Date(0) : new Date(startedAt.getTime() - this.intervalMs);
 
-        for await (const event of provider.listMessages(since)) {
-            await this.mail.applyEvent(provider.name, event);
-        }
+        const failures = new Map<string, unknown>();
+        const attempt = async (event: MessageEvent) => {
+            if (failures.has(event.providerId)) return;
+            await this.mail.applyEvent(provider.name, event).catch(err => failures.set(event.providerId, err));
+        };
+        for (const providerId of await this.mail.store.getSyncFailed(provider.name)) await attempt({ type: "message", providerId });
+        for await (const event of provider.listMessages(since)) await attempt(event);
         for await (const { providerId, status } of provider.listOutbound(since)) {
             await this.mail.applyStatus(provider.name, providerId, status, null);
         }
+        await this.mail.store.setSyncFailed(provider.name, [...failures.keys()]);
         await this.mail.store.setSyncCursor(provider.name, startedAt.toISOString());
+        if (failures.size) {
+            throw new AggregateError(failures.values(), `${provider.name}: could not sync ${failures.size} message(s), will retry: ${[...failures.keys()].join(", ")}`);
+        }
     }
 }
