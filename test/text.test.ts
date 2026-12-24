@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { htmlToText, normalizeSubject } from "../src/core/text.ts";
+import { decodeEntities, htmlToText, normalizeSubject } from "../src/core/text.ts";
 import type { MessageView } from "../src/core/mail.ts";
 import { messageBubble } from "../src/ui/views.ts";
 
@@ -30,6 +30,14 @@ describe("text of received messages", () => {
         time("links <a>", () => bubble("Site: http://a.test", fill("<a>")));
         time("subject", () => normalizeSubject(`re${fill(" ")}x`));
         assert.deepEqual(slow, []);
+    });
+
+    test("a body with hundreds of thousands of lines is shown", () => {
+        assert.match(bubble("hola\n".repeat(300_000)), /hola/);
+    });
+
+    test("an unknown entity stays as written", () => {
+        assert.equal(decodeEntities("&AMP; &constructor; &nope;"), "& &constructor; &nope;");
     });
 
     test("scripts, styles and tags are left out; markup that never closes stays as text", () => {

@@ -431,7 +431,7 @@ const columns = (line: string) => [...line.trimEnd()].length;
  */
 function unwrapped(text: string): string {
     const lines = text.split("\n");
-    const width = Math.max(0, ...lines.filter(line => !URI.test(line)).map(columns));
+    const width = lines.reduce((widest, line) => URI.test(line) ? widest : Math.max(widest, columns(line)), 0);
     if (width < WRAP_WIDTH.min || width > WRAP_WIDTH.max) return text;
     const wrapped = lines.map((line, i) => {
         const next = lines[i + 1]?.trim();

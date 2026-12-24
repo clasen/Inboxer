@@ -107,7 +107,7 @@ Rules for agents:
 - A new conversation needs `mailbox`, `to` and `subject`.
 - `list_mailboxes` gives each mailbox's `kind`. In a `chat` mailbox (a phone line) addresses are phone numbers, a thread is the whole conversation with one number, and a message is plain text: no `subject`, `cc`, `bcc` or `html`. `send({ mailbox, to: ["+5491155550000"], text })` joins that number's thread. Messages with status `read` were seen by the recipient. WhatsApp only delivers free text within 24 hours of the person's last message; a later send fails.
 - `update_draft` needs the draft's current `version`. On a conflict the error includes `current`; re-read it before retrying.
-- A draft whose `pending` is set is in the reviewer's undo window and is about to be sent or discarded; `update_draft` fails until it ends.
+- A draft whose `pending` is set is in the reviewer's undo window and is about to be sent or discarded; `update_draft`, `send_draft` and `discard_draft` fail until it ends.
 - Never `force` an update of a draft with `edited_by_human: true` unless the user explicitly asks; the human's edit wins.
 - `send_draft` sends the last saved version. A failed send leaves the draft pending and retrying is safe.
 - `label` and `mark` accept message ids or thread ids; a thread id applies to every message in it. Archived threads come back to the inbox when a new message arrives.

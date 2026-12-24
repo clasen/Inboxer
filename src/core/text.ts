@@ -1,4 +1,4 @@
-const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
+const ENTITIES = new Map([["amp", "&"], ["lt", "<"], ["gt", ">"], ["quot", '"'], ["apos", "'"], ["nbsp", " "]]);
 const ENTITY = /&(#x[0-9a-f]+|#\d+|[a-z]+);/gi;
 
 function decodeEntity(match: string, code: string): string {
@@ -6,7 +6,7 @@ function decodeEntity(match: string, code: string): string {
         const n = code[1]?.toLowerCase() === "x" ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10);
         return n <= 0x10ffff ? String.fromCodePoint(n) : match;
     }
-    return ENTITIES[code.toLowerCase()] ?? match;
+    return ENTITIES.get(code.toLowerCase()) ?? match;
 }
 
 export function decodeEntities(value: string): string {

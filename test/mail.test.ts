@@ -397,6 +397,28 @@ describe("mail core", () => {
         await assert.rejects(found({ since: "last monday" }), InvalidRequestError);
     });
 
+    test("an agent cannot discard a draft a human is sending", async () => {
+        const draft = await h.mail.createDraft({ mailbox: "support", to: ["ana@customer.test"], subject: "Hi", text: "Hello" }, agent);
+        await h.mail.schedule(draft.id, "send", human, "1");
+        await assert.rejects(h.mail.discardDraft(draft.id, agent), /about to send/);
+        h.mail.stopPending();
+        assert.equal((await h.store.requireMessage(draft.id)).pending?.action, "send");
+    });
+
+    test("a status already known changes nothing and is not announced", async () => {
+        const sent = await h.mail.send({ mailbox: "support", to: ["ana@customer.test"], subject: "Hi", text: "Hello" }, agent);
+        let changes = 0;
+        h.mail.changes.addEventListener("change", () => { changes++; });
+        await h.mail.applyStatus("fake", sent.provider_id!, "delivered", null);
+        assert.equal(changes, 1);
+        await h.mail.applyStatus("fake", sent.provider_id!, "delivered", null);
+        await h.mail.applyStatus("fake", sent.provider_id!, "sent", sent.message_id);
+        await h.mail.applyStatus("fake", "someone-else", "delivered", null);
+        assert.equal(changes, 1);
+        await h.mail.applyStatus("fake", sent.provider_id!, "delivered", "<rewritten@provider.test>");
+        assert.equal(changes, 2);
+    });
+
     test("a draft in its undo window cannot be sent by an agent", async () => {
         const draft = await h.mail.createDraft({ mailbox: "support", to: ["ana@customer.test"], subject: "Hi", text: "no" }, agent);
         await h.mail.schedule(draft.id, "discard", human, "1");

@@ -150,8 +150,12 @@ export class Mail {
     /** Runs `fn` in the store's write queue, then announces the change. */
     private async write<T>(fn: () => Promise<T>): Promise<T> {
         const result = await this.store.serialize(fn);
-        this.changes.dispatchEvent(new Event("change"));
+        this.announceChange();
         return result;
+    }
+
+    private announceChange(): void {
+        this.changes.dispatchEvent(new Event("change"));
     }
 
     private provider(name: string): MailProvider {
@@ -352,22 +356,29 @@ export class Mail {
         await this.applyStatus(provider, event.providerId, event.status, event.messageId);
     }
 
-    /** Status updates never move backwards: a late `sent` does not overwrite `delivered`. */
+    /**
+     * Status updates never move backwards: a late `sent` does not overwrite `delivered`. Every sync reports
+     * statuses already known, so one that brings nothing new writes and announces nothing.
+     */
     async applyStatus(provider: string, providerId: string, status: DeliveryStatus, messageId: string | null): Promise<void> {
         if (!await this.store.lookupProviderId(provider, providerId)) await this.deliveriesSettled(provider);
-        return this.write(async () => {
+        const changed = await this.store.serialize(async () => {
             const id = await this.store.lookupProviderId(provider, providerId);
-            if (!id) return;
+            if (!id) return false;
             const message = await this.store.requireMessage(id);
-            if (message.direction !== "out") return;
-            const current = STATUS_RANK[message.status as DeliveryStatus] ?? 0;
-            if (STATUS_RANK[status] > current) message.status = status;
-            if (messageId && messageId !== message.message_id) {
+            if (message.direction !== "out") return false;
+            const advances = STATUS_RANK[status] > (STATUS_RANK[message.status as DeliveryStatus] ?? 0);
+            const renamed = !!messageId && messageId !== message.message_id;
+            if (!advances && !renamed) return false;
+            if (advances) message.status = status;
+            if (renamed) {
                 message.message_id = messageId;
                 await this.store.indexMessageId(messageId, id);
             }
             await this.store.putMessage(message);
+            return true;
         });
+        if (changed) this.announceChange();
     }
 
     // Queries
@@ -686,7 +697,11 @@ export class Mail {
     }
 
     discardDraft(id: string, actor: Actor): Promise<void> {
-        return this.write(() => this.discardDraftUnlocked(id, actor));
+        return this.write(async () => {
+            const { pending } = await this.requireDraft(id, actor);
+            if (pending) throw new InvalidRequestError(`Draft ${id} is about to ${pending.action}; undo it first`);
+            await this.discardDraftUnlocked(id, actor);
+        });
     }
 
     private async discardDraftUnlocked(id: string, actor: Actor): Promise<void> {
