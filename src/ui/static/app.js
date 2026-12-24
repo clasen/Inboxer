@@ -104,9 +104,13 @@ document.addEventListener("click", event => {
     if (compose && dialog) {
         event.preventDefault();
         dialog.showModal();
-        const to = dialog.querySelector("#compose-to");
-        if (compose.dataset.compose) to.value = compose.dataset.compose;
-        (compose.dataset.compose ? dialog.querySelector("#compose-subject") : to).focus();
+        const { compose: to, subject, body } = compose.dataset;
+        const fields = [["#compose-to", to], ["#compose-subject", subject], ["textarea", body]].map(([selector, value]) => {
+            const field = dialog.querySelector(selector);
+            if (value) field.value = value;
+            return field;
+        });
+        (fields.find(field => !field.value) ?? fields.at(-1)).focus();
     } else if (target.closest("[data-close]")) {
         closeSheet(target.closest("dialog"));
     } else if (target.closest("[data-context-toggle]")) {

@@ -317,7 +317,7 @@ describe("http", () => {
 
     test("mobile review selects the requested draft and protects unfinished mail", { skip: !process.env.CHROME_BIN, timeout: 15000 }, async () => {
         const cookie = await signIn(h);
-        h.provider.addInbound({ providerId: "one", text: "Contact bob@customer.test" });
+        h.provider.addInbound({ providerId: "one", text: "Contact bob@customer.test or mailto:list@customer.test?subject=unsubscribe&body=Stop%20it" });
         await webhook(h, [{ type: "message", providerId: "one" }]);
         const client = await mcpClient(h);
         const [thread] = (await call(client, "list_threads")).data;
@@ -373,6 +373,13 @@ describe("http", () => {
             get("#messages [data-compose]").click();
             const next = new FormData(form);
             check(next.get("to") === "bob@customer.test" && !next.get("text") && !next.get("subject") && !files.files!.length, "stale mail");
+            check(document.activeElement === get("#compose-subject"), "the first empty field must have focus");
+            const reopened = new Promise(resolve => get("#compose").addEventListener("close", resolve, { once: true }));
+            get("#compose [data-close]").click();
+            await reopened;
+            get("#messages [data-subject]").click();
+            const prefilled = new FormData(form);
+            check(prefilled.get("to") === "list@customer.test" && prefilled.get("subject") === "unsubscribe" && prefilled.get("text") === "Stop it", "mailto fields");
             get("#compose [data-close]").click();
             const reply = get(".composer textarea") as HTMLTextAreaElement;
             reply.value = "Unfinished";
@@ -746,6 +753,26 @@ describe("http", () => {
         assert.ok(body.includes('</a>\nSite [<a href="https://example.com/s" target="_blank" rel="noopener noreferrer">example.com</a>]\n(pic)\n'));
         assert.ok(body.includes('Write to <a href="mailto:hi@there.test" data-compose="hi@there.test">hi@there.test</a>.'));
         assert.ok(!body.includes('"onmouseover="'));
+    });
+
+    test("a mailto: address is one link that carries its recipient, subject and body to New mail", async () => {
+        const cookie = await signIn(h);
+        const text = "No more? Unsubscribe: mailto:hi@there.test?subject=unsubscribe\nPlain (mailto:hi@there.test).\nList: mailto:u-a=b.test@there.test?subject=Re%3A+1&amp;body=100%\nStop: mailto:stop@there.test?body=https://there.test/1";
+        h.provider.addInbound({ providerId: "x", text, html: '<p><a href="mailto:stop@there.test">Stop</a></p>' });
+        await webhook(h, [{ type: "message", providerId: "x" }]);
+        const client = await mcpClient(h);
+        const [thread] = (await call(client, "list_threads")).data;
+        const { data: draft } = await call(client, "create_draft", { mailbox: "support", to: ["ana@customer.test"], subject: "Hi", text: "Write to mailto:hi@there.test?subject=yes" });
+        await client.close();
+        const body = await (await req(h, `/threads/${thread.id}`, { cookie })).text();
+        assert.ok(body.includes([
+            'No more? Unsubscribe: <a href="mailto:hi@there.test?subject=unsubscribe" data-compose="hi@there.test" data-subject="unsubscribe">hi@there.test</a>',
+            'Plain (<a href="mailto:hi@there.test" data-compose="hi@there.test">hi@there.test</a>).',
+            'List: <a href="mailto:u-a=b.test@there.test?subject=Re%3A+1&amp;body=100%" data-compose="u-a=b.test@there.test" data-subject="Re:+1" data-body="100%">u-a=b.test@there.test</a>',
+            '<a href="mailto:stop@there.test?body=https://there.test/1" data-compose="stop@there.test" data-body="https://there.test/1">Stop</a>',
+        ].join("\n")));
+        const review = await (await req(h, `/drafts/${draft.id}`, { cookie })).text();
+        assert.ok(review.includes('data-subject="yes">mailto:hi@there.test?subject=yes</a>'));
     });
 
     test("a web address escaped by the sender's template links to the address it stands for", async () => {

@@ -273,7 +273,7 @@ function withoutImagePlaceholders(m: MessageView): string {
 
 const unopened = (url: string, open: string, close: string) => url.endsWith(close) && url.split(close).length > url.split(open).length;
 
-const LINKABLE = /https?:\/\/[^\s<>"]+|[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
+const LINKABLE = /https?:\/\/[^\s<>"]+|mailto:[^\s<>"?@]+@[\w-]+(?:\.[\w-]+)+(?:\?[^\s<>"]*)?|[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 const CLOSERS: Record<string, string> = { "(": ")", "[": "]", "<": ">" };
 const ENDS_IN_ENTITY = /&(?:#x[0-9a-f]+|#\d+|[a-z]+);$/i;
 const IMAGE_PATH = /\.(?:png|jpe?g|gif|webp|svg)$/i;
@@ -296,15 +296,24 @@ function linkLabels(html: string): RegExp[] {
         .map(label => new RegExp(`(?<![\\p{L}\\p{N}])${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/ /g, "\\s+")}$`, "u"));
 }
 
+/** A link to New mail with the recipient, subject and body its mailto: address carries; reads `shown`, or the recipient. */
+function mailLink(url: string, shown?: string): View {
+    // Unlike in a web address, a plus sign here is a plus sign.
+    const query = url.slice("mailto:".length).replaceAll("+", "%2B").replace(/^[^?]*/, to => to.replaceAll("&", "%26")).replace("?", "&");
+    const fields = new URLSearchParams(`to=${query}`);
+    const to = fields.get("to")!, subject = fields.get("subject"), body = fields.get("body");
+    return h`<a href="${url}" data-compose="${to}"${when(subject, () => h` data-subject="${subject!}"`)}${when(body, () => h` data-body="${body!}"`)}>${shown ?? to}</a>`;
+}
+
 /**
  * Plain text with its web and mail addresses turned into links; a mail address opens New mail.
  * Mail written from HTML puts a link's address in brackets after its label, so the text reads past it:
  * a labelled address shows as its host, an image's address is left out, and an address that repeats shows once.
  * A web address carrying HTML entities was escaped by the sender's template, so the link gets the address they stand for.
- * `compact` is for mail already sent or received: a web address shows as its host and path. `labels` are the
- * links of that mail's HTML part: where one stands right before an address, in brackets or after a colon, it is
- * the link and the address goes unseen, as in the HTML. A draft keeps its addresses whole, since the reviewer
- * approves them.
+ * `compact` is for mail already sent or received: a web address shows as its host and path, a mailto:
+ * one as its recipient. `labels` are the links of that mail's HTML part: where one stands right before an address,
+ * in brackets or after a colon, it is the link and the address goes unseen, as in the HTML. A draft keeps its
+ * addresses whole, since the reviewer approves them.
  */
 function linked(text: string, compact = false, labels: RegExp[] = []): View {
     const parts: View[] = [];
@@ -312,8 +321,10 @@ function linked(text: string, compact = false, labels: RegExp[] = []): View {
     for (const match of text.matchAll(LINKABLE)) {
         if (match.index < last) continue;
         let address = match[0];
-        const web = address.includes("://");
-        while (web && ((/[.,;:!?'*]$/.test(address) && !ENDS_IN_ENTITY.test(address)) || unopened(address, "(", ")") || unopened(address, "[", "]"))) address = address.slice(0, -1);
+        const mailto = address.startsWith("mailto:");
+        const web = !mailto && address.includes("://");
+        const uri = web || mailto;
+        while (uri && ((/[.,;:!?'*]$/.test(address) && !ENDS_IN_ENTITY.test(address)) || unopened(address, "(", ")") || unopened(address, "[", "]"))) address = address.slice(0, -1);
         const end = match.index + address.length;
         const opening = OPENER.exec(text.slice(last, match.index));
         const closing = CLOSER.exec(text.slice(end));
@@ -326,15 +337,16 @@ function linked(text: string, compact = false, labels: RegExp[] = []): View {
             continue;
         }
         const labelled = enclosed && LABEL.test(text.slice(0, bracket));
-        const url = web ? decodeEntities(address) : address;
+        const url = uri ? decodeEntities(address) : `mailto:${address}`;
         const before = text.slice(last, enclosed ? bracket + 1 : match.index);
         const lead = text.slice(last, bracket);
         const stem = enclosed ? lead.trimEnd() : lead.replace(/\s*:\s*$/, "");
         let named: RegExpExecArray | null = null;
-        if (compact && web && (enclosed || stem !== lead)) for (const label of labels) if ((named = label.exec(stem))) break;
+        if (compact && uri && (enclosed || stem !== lead)) for (const label of labels) if ((named = label.exec(stem))) break;
         const open = h`<a href="${url}" target="_blank" rel="noopener noreferrer"`;
-        if (named) parts.push(h`${stem.slice(0, named.index)}${open}>${named[0].replace(/\s+/g, " ")}</a>`);
-        else if (!web) parts.push(h`${before}<a href="mailto:${address}" data-compose="${address}">${address}</a>`);
+        const label = named?.[0].replace(/\s+/g, " ");
+        if (named) parts.push(h`${stem.slice(0, named.index)}${web ? h`${open}>${label!}</a>` : mailLink(url, label)}`);
+        else if (!web) parts.push(h`${before}${mailLink(url, mailto && !compact ? url : undefined)}`);
         else if (compact && labelled) parts.push(h`${before}${open}>${url.split("/")[2]}</a>`);
         else if (compact) parts.push(h`${before}${open} class="address">${url.replace(/^https?:\/\//, "").split(/[?#]/)[0]!.replace(/\/$/, "")}</a>`);
         else parts.push(h`${before}${open}>${url}</a>`);
@@ -350,7 +362,7 @@ function linked(text: string, compact = false, labels: RegExp[] = []): View {
 
 /** Widths at which mail software wraps plain text; a longest line outside them was not wrapped at a column. */
 const WRAP_WIDTH = { min: 60, max: 80 };
-const WEB = /https?:\/\//;
+const URI = /https?:\/\/|mailto:/;
 /** A line that opens a list item or a quote starts on its own, however full the line above is. */
 const OPENS_ITEM = /^\s*(?:[-*•>]|\d+[.)])(?:\s|$)/;
 const columns = (line: string) => [...line.trimEnd()].length;
@@ -362,11 +374,11 @@ const columns = (line: string) => [...line.trimEnd()].length;
  */
 function unwrapped(text: string): string {
     const lines = text.split("\n");
-    const width = Math.max(0, ...lines.filter(line => !WEB.test(line)).map(columns));
+    const width = Math.max(0, ...lines.filter(line => !URI.test(line)).map(columns));
     if (width < WRAP_WIDTH.min || width > WRAP_WIDTH.max) return text;
     const wrapped = lines.map((line, i) => {
         const next = lines[i + 1]?.trim();
-        return !!next && !!line.trim() && !WEB.test(line) && !OPENS_ITEM.test(next) && columns(line) + 1 + columns(next.split(/\s/)[0]!) > width;
+        return !!next && !!line.trim() && !URI.test(line) && !OPENS_ITEM.test(next) && columns(line) + 1 + columns(next.split(/\s/)[0]!) > width;
     });
     if (wrapped.filter(Boolean).length < 2) return text;
     return lines.reduce((joined, line, i) => joined + (wrapped[i - 1] ? ` ${line.trimStart()}` : `${i ? "\n" : ""}${line}`).replace(wrapped[i] ? /\s+$/ : /$/, ""), "");
